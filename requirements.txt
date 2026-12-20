@@ -1,0 +1,28 @@
+# LocalFlow dependencies (Windows, Python 3.12+)
+# Low-Resource / Low-VRAM First architecture.
+# Dependencies are grouped by phase. In Phase 0, only pytest is installed into .venv.
+# Install subsequent phase dependencies when that phase begins.
+
+# --- Core / Testing (Phase 0) ---
+pytest>=8.0.0
+
+# --- Phase 1: Audio Recording, Silence Gate & Local STT (CUDA int8 default / CPU int8 for Zero-VRAM) ---
+numpy>=1.26.0
+sounddevice>=0.5.0
+faster-whisper>=1.1.0
+# Required on Windows for CUDA int8 mode (registered via src/stt/cuda_env.py):
+nvidia-cudnn-cu12>=9.1
+# Optional only if system CUDA 12 Toolkit cublas64_12.dll is not installed:
+# nvidia-cublas-cu12>=12.4
+
+# --- Phase 2: Local LLM Auto-Editor (Ollama HTTP client, 0.8B–1.7B models) ---
+httpx>=0.27.0
+
+# --- Phase 3–5: Tray UI, Floating HUD, Global Hotkeys, Win32 Integration ---
+PySide6>=6.7.0
+pywin32>=308
+psutil>=6.0.0
+pynput>=1.7.7
+
+# --- Phase 6: AI Meeting Notetaker (WASAPI Loopback, zero AI models during recording) ---
+PyAudioWPatch>=0.2.12.7

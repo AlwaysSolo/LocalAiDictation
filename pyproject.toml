@@ -1,0 +1,10 @@
+[project]
+name = "localflow"
+version = "0.1.0"
+description = "100% local, open-source Windows Wispr Flow clone for English and Farsi"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v"
