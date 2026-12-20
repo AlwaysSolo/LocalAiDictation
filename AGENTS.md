@@ -29,15 +29,16 @@ data/         # Runtime SQLite DB, config.json, temp WAVs (gitignored — never 
 - Do not use the cached `Systran/faster-whisper-medium.en` model for multilingual dictation (`.en` is English-only).
 
 ## 4. Resource Profiles & Model Defaults (DO NOT revert to 7B/fp16 defaults)
-- **`Eco (Ultra-Low VRAM)` [DEFAULT] — ~1.0–1.5 GB peak VRAM, 0 GB idle:**
-  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`device="cuda"`, `compute_type="int8"`, **~988 MiB VRAM**, 0.57–0.76 s latency on RTX 4060 Ti) with idle auto-unload timer (default **5 min**, `del model; gc.collect()`).
-  - LLM: `qwen3:1.7b` (also benchmark `gemma3:1b` & `qwen3.5:0.8b` in Phase 2, testing both `num_gpu=0` CPU/RAM for ~1.0 GB total app VRAM and GPU mode). `num_ctx=2048`, `think: false`, `keep_alive="2m"`. Optional upgrade: `qwen3.5:2b`.
-- **`Zero-VRAM / Gaming Mode` — 0 GB VRAM always:**
-  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`device="cpu"`, `compute_type="int8"`, `cpu_threads=6`–`8`; ~14.8 s on i7-10700F, 0 GB VRAM)
-  - LLM: Ollama with `options: {"num_gpu": 0}`, `keep_alive="2m"`
-- **`Fast GPU Mode` — ~2.5–3.0 GB peak VRAM, 0 GB idle:**
-  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`cuda`, `int8`, ~988 MiB VRAM) with idle auto-unload timer (default **5 min**, `del model; gc.collect()`)
-  - LLM: `gemma3:1b` or `qwen3:1.7b` on GPU (`think: false`, `keep_alive="2m"`)
+- **`Eco (Ultra-Low VRAM)` [DEFAULT] — ~1.0 GB peak VRAM total, 0 GB idle:**
+  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`device="cuda"`, `compute_type="int8"`, **~900–988 MiB VRAM**, 0.57–0.76 s latency on RTX 4060 Ti) with idle auto-unload timer (default **5 min**, `del model; gc.collect()`).
+  - LLM: **`qwen3:1.7b`** (Phase 2 winner: 10/12 passed, 6/6 EN, 4/6 FA) with `num_gpu=0` (**0 MB extra LLM VRAM**, ~1.49 s warm on i7-10700F), `num_ctx=2048`, `think: false`, `keep_alive="2m"`, cold-load timeout `45.0s`.
+- **`Fast GPU Mode` — ~2.5 GB peak VRAM, 0 GB idle:**
+  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`cuda`, `int8`, ~900–988 MiB VRAM) with idle auto-unload timer (default **5 min**, `del model; gc.collect()`)
+  - LLM: **`qwen3:1.7b`** on GPU (`num_gpu=None`, ~1.5 GB VRAM, ~0.10–0.25 s warm, `think: false`, `keep_alive="2m"`).
+- **`Zero-VRAM / Gaming Mode` — 0 MB VRAM always:**
+  - STT: `deepdml/whisper-large-v3-turbo-ct2` (`device="cpu"`, `compute_type="int8"`, `cpu_threads=6`–`8`; ~14.8 s on i7-10700F, 0 MB VRAM)
+  - LLM: **`qwen3:1.7b`** with `options: {"num_gpu": 0}`, `keep_alive="2m"` (0 MB VRAM)
+- *Dropped candidates from Phase 2 benchmark:* `gemma3:1b` (6/12, language hallucinations), `qwen3.5:0.8b` (7/12, translated Farsi list into English). Optional future upgrade: `qwen3.5:2b`.
 - **Language Constraint:** Strictly `en` and `fa` (`auto_en_fa`, `en`, `fa`). Trim silence before `model.detect_language(audio)`, filter probabilities solely to `{"en", "fa"}`, pick `argmax`, then call `transcribe(..., language=chosen, condition_on_previous_text=False)`.
 - **Audio Hardware Note:** Prefer `Microphone (USB2.0 Device)` over Bluetooth HFP mic (`Microphone (WH-XB900N)`) so headphones stay in A2DP stereo mode. Resolve mic preference by **device name + host API** (not numeric index, since Windows can reorder indices between runs). Avoid defaulting to virtual audio devices.
 

@@ -17,20 +17,19 @@
 - **Audio Outputs:** `Headphones (WH-XB900N)`, `Headset Earphone (WH-XB900N Hands-Free)`, `Realtek Digital Output`, `Dell AW2720HF`, `S27E590`, `Speakers (Voice Changer Virtual Audio Device)`
 - **Disk Free:** `C:` 536.8 GB, `F:` 146.8 GB
 
-## Resource Profiles & Model Defaults (Updated with Phase 1 Benchmark Results)
-*Phase 1 RTX 4060 Ti benchmark:* `turbo cpu int8` = ~14.8–14.9 s (too slow for live dictation); **`turbo cuda int8` = 0.76 s (EN) / 0.57 s (FA), ~988 MiB VRAM (< 1 GB)**, best accuracy; `small cuda int8` = ~0.55 s, ~234–385 MiB VRAM, noticeably worse Farsi accuracy.
+## Resource Profiles & Model Defaults (Locked from Phase 1 & Phase 2 Benchmarks)
+*Phase 1 RTX 4060 Ti benchmark:* **`turbo cuda int8` = 0.76 s (EN) / 0.57 s (FA), ~900–988 MiB VRAM (< 1 GB)**, best accuracy; `turbo cpu int8` = ~14.8–14.9 s; `small cuda int8` = ~0.55 s, worse Farsi accuracy.
+*Phase 2 Ollama benchmark:* **`qwen3:1.7b` WINNER (10/12; 6/6 EN, 4/6 FA)** — ~1.49 s warm on CPU `num_gpu=0` (**0 extra LLM VRAM**, +900 MiB total live with Whisper), or **0.10–0.25 s** warm on GPU (~1.5 GB VRAM). Dropped `gemma3:1b` (6/12, language hallucinations) and `qwen3.5:0.8b` (7/12, translated Farsi list into English).
 
-1. **`Eco (Ultra-Low VRAM)` [DEFAULT] — ~1.0–1.5 GB Peak VRAM, 0 GB Idle**
-   - **STT:** `deepdml/whisper-large-v3-turbo-ct2`, `device="cuda"`, `compute_type="int8"` (**~988 MiB VRAM**, 0.57–0.76 s latency) + idle auto-unload timer (default **5 min**, `del model; gc.collect()`)
-   - **Auto-Edit LLM (Ollama):** Default candidate `qwen3:1.7b` (~1.4 GB download, `num_ctx=2048`, `think: false`). Phase 2 benchmarks `gemma3:1b`, `qwen3.5:0.8b`, and `qwen3:1.7b` across **both `num_gpu=0` CPU/RAM** (~1.0 GB total app VRAM) and **GPU**.
-   - *Optional quality upgrade (Settings dropdown):* `qwen3.5:2b` (~2.8 GB VRAM)
-   - **Idle Release:** `keep_alive="2m"` on dictation calls (frees 100% VRAM after 2 min idle)
-2. **`Zero-VRAM / Gaming Mode` — 0 GB VRAM Always**
+1. **`Eco (Ultra-Low VRAM)` [DEFAULT] — ~1.0 GB Peak VRAM Total, 0 GB Idle**
+   - **STT:** `deepdml/whisper-large-v3-turbo-ct2` (`cuda`, `int8`, ~900–988 MiB VRAM) + idle auto-unload **5 min** (`del model; gc.collect()`)
+   - **LLM:** **`qwen3:1.7b`** (`num_gpu=0` CPU/RAM, **0 MB extra VRAM**, `num_ctx=2048`, `think: false`, `keep_alive="2m"`, timeout `45.0s`)
+2. **`Fast GPU Mode` — ~2.5 GB Peak VRAM, 0 GB Idle**
+   - **STT:** `deepdml/whisper-large-v3-turbo-ct2` (`cuda`, `int8`, ~900–988 MiB VRAM) + idle auto-unload **5 min**
+   - **LLM:** **`qwen3:1.7b`** on GPU (`num_gpu=None`, ~1.5 GB VRAM, ~0.10–0.25 s warm, `think: false`, `keep_alive="2m"`)
+3. **`Zero-VRAM / Gaming Mode` — 0 MB VRAM Always**
    - **STT:** `deepdml/whisper-large-v3-turbo-ct2` (`cpu`, `int8`, `cpu_threads=6`–`8`, ~14.8 s)
-   - **LLM:** Ollama with `options: {"num_gpu": 0}`, `keep_alive="2m"` (~3 GB total RAM, **0 MB VRAM**)
-3. **`Fast GPU Mode` — ~2.5–3.0 GB Peak VRAM, 0 GB Idle**
-   - **STT:** `deepdml/whisper-large-v3-turbo-ct2` (`cuda`, `int8`, ~988 MiB VRAM) + idle auto-unload timer (default **5 min**, `del model; gc.collect()`)
-   - **LLM:** `gemma3:1b` (~1.0 GB) or `qwen3:1.7b` (~1.5 GB) on GPU, `think: false`, `keep_alive="2m"`
+   - **LLM:** **`qwen3:1.7b`** (`num_gpu=0`, `keep_alive="2m"`) — **0 MB VRAM**
 
 > Note: Check Ollama version before pulling `qwen3.5:0.8b` / `qwen3.5:2b` in Phase 2 (update from `0.15.6` if unsupported).
 
