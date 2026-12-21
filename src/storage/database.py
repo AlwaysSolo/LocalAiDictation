@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.storage.config import DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_V1_SQL = """
 CREATE TABLE IF NOT EXISTS settings_meta (
@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS vocabulary (
     notes TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
+);
+"""
+
+_SCHEMA_V2_SQL = """
+CREATE TABLE IF NOT EXISTS snippets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger TEXT NOT NULL,
+    trigger_norm TEXT NOT NULL UNIQUE,
+    expansion TEXT NOT NULL,
+    match_mode TEXT NOT NULL DEFAULT 'exact',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -100,16 +113,30 @@ class Database:
         return self._raw_path
 
     def initialize(self) -> None:
-        """Apply schema v1 DDL and seed default tone rules exactly once."""
+        """Apply incremental SQLite migrations (v1 -> v2) non-destructively."""
         with self._lock:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(_SCHEMA_V1_SQL)
-            self._conn.execute(
-                "INSERT OR IGNORE INTO settings_meta (key, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
+
+            version_row = self._conn.execute(
+                "SELECT value FROM settings_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            current_version = int(version_row["value"]) if version_row is not None else 1
+
+            if version_row is None:
+                self._conn.execute(
+                    "INSERT INTO settings_meta (key, value) VALUES ('schema_version', '1')"
+                )
+
+            if current_version < 2:
+                self._conn.executescript(_SCHEMA_V2_SQL)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings_meta (key, value) VALUES ('schema_version', '2')"
+                )
+                current_version = 2
+
             seeded_row = self._conn.execute(
                 "SELECT value FROM settings_meta WHERE key = 'tone_rules_seeded'"
             ).fetchone()

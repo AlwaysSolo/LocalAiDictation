@@ -87,16 +87,15 @@ def build_edit_messages(
     vocabulary: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
     """Construct compact chat messages (system + few-shot turns + raw dictation)."""
-    messages: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": build_system_prompt(
-                language=language,
-                tone=tone,
-                vocabulary=vocabulary,
-            ),
-        }
-    ]
+    system_content = build_system_prompt(
+        language=language,
+        tone=tone,
+        vocabulary=vocabulary,
+    )
+    if "__SNIPPET_" in raw_text:
+        system_content += "\nKeep any __SNIPPET_N__ placeholder token exact and unchanged."
+
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
     for raw_example, cleaned_example in FEW_SHOT_EXAMPLES:
         messages.append({"role": "user", "content": raw_example})
         messages.append({"role": "assistant", "content": cleaned_example})

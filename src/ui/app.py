@@ -21,6 +21,7 @@ from src.audio.devices import AudioDeviceError
 from src.audio.recorder import MicRecorder, MicRecorderConfig
 from src.llm.editor import AutoEditor
 from src.llm.ollama_client import OllamaClient, OllamaConfig
+from src.llm.snippet_matcher import match_snippets, restore_placeholders
 from src.storage.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_DB_PATH,
@@ -29,6 +30,7 @@ from src.storage.config import (
     save_config,
 )
 from src.storage.database import Database
+from src.storage.snippets import SnippetRepository
 from src.storage.tone_rules import ToneMatch, ToneRulesRepository
 from src.storage.vocabulary import VocabularyRepository
 from src.stt.language import LanguageMode
@@ -139,6 +141,9 @@ class DictationOutcome:
     tone: str = "default"
     tone_rule: str = "Default"
     whisper_prompt: str | None = None
+    snippet_matched: bool = False
+    snippet_mode: str | None = None
+    snippet_triggers: tuple[str, ...] = ()
 
 
 def run_dictation_pipeline(
@@ -152,13 +157,15 @@ def run_dictation_pipeline(
     tone: str = "default",
     tone_rule: str = "Default",
     vocabulary_repo: VocabularyRepository | None = None,
+    snippets_repo: SnippetRepository | None = None,
     on_stage: Callable[[str, str], None] | None = None,
 ) -> DictationOutcome:
-    """Execute Transcribe (with vocab) -> optional Auto-Edit (with tone+vocab) -> Inject.
+    """Execute Transcribe (vocab) -> Snippet Match -> optional Auto-Edit -> Inject.
 
-    Custom vocabulary ``initial_prompt`` runs OUTSIDE ``auto_edit_enabled`` so spelling
-    hints improve Whisper even in fast RAW mode. (Phase 5 exact Voice Snippets will also
-    sit outside the guard.)
+    Both custom vocabulary ``initial_prompt`` AND Voice Snippets run OUTSIDE
+    ``auto_edit_enabled`` so they work identically in fast RAW mode and AI mode.
+    Full-utterance (``exact``) snippets bypass ``AutoEditor`` completely; ``inline``
+    snippets protect verbatim URLs/templates using ``__SNIPPET_N__`` placeholders.
     """
     if on_stage is not None:
         on_stage("transcribing", "Transcribing…")
@@ -184,11 +191,63 @@ def run_dictation_pipeline(
             whisper_prompt=whisper_prompt,
         )
 
+    enabled_snippets = (
+        snippets_repo.list_entries(enabled_only=True)
+        if snippets_repo is not None
+        else ()
+    )
+    snip_match = match_snippets(stt_res.text, enabled_snippets)
+
+    # Full-utterance exact snippet: bypass AutoEditor completely in both AI and RAW modes.
+    if snip_match.mode == "exact" and snip_match.exact_expansion is not None:
+        injector.inject_text(snip_match.exact_expansion)
+        return DictationOutcome(
+            skipped=False,
+            injected_text=snip_match.exact_expansion,
+            auto_edit_used=False,
+            tone=tone,
+            tone_rule=tone_rule,
+            whisper_prompt=whisper_prompt,
+            snippet_matched=True,
+            snippet_mode="exact",
+            snippet_triggers=snip_match.matched_triggers,
+        )
+
     final_text = stt_res.text
     used_fallback = False
     fallback_reason: str | None = None
+    auto_edit_used = False
 
-    if auto_edit_enabled:
+    if snip_match.mode == "inline":
+        if auto_edit_enabled:
+            if on_stage is not None:
+                on_stage("editing", "Editing…")
+            llm_vocab = (
+                vocabulary_repo.get_prompt_terms(language=stt_res.language)
+                if vocabulary_repo is not None
+                else None
+            )
+            edit_kwargs: dict[str, Any] = {"language": stt_res.language}
+            if tone and tone != "default":
+                edit_kwargs["tone"] = tone
+            if llm_vocab:
+                edit_kwargs["vocabulary"] = llm_vocab
+            edit_res = editor.edit(snip_match.text_for_llm, **edit_kwargs)
+            restored, missing = restore_placeholders(edit_res.text, snip_match.placeholders)
+            if missing:
+                # Safe fallback: LLM dropped a placeholder token; keep raw text + exact expansions.
+                final_text, _ = restore_placeholders(snip_match.text_for_llm, snip_match.placeholders)
+                used_fallback = True
+                fallback_reason = f"snippet_token_dropped:{','.join(missing)}"
+            else:
+                final_text = restored
+                used_fallback = edit_res.used_fallback
+                fallback_reason = edit_res.fallback_reason
+                auto_edit_used = not edit_res.used_fallback
+        else:
+            # RAW mode: restore exact inline snippet expansions directly (zero LLM call).
+            final_text, _ = restore_placeholders(snip_match.text_for_llm, snip_match.placeholders)
+    elif auto_edit_enabled:
         if on_stage is not None:
             on_stage("editing", "Editing…")
         llm_vocab = (
@@ -196,7 +255,7 @@ def run_dictation_pipeline(
             if vocabulary_repo is not None
             else None
         )
-        edit_kwargs: dict[str, Any] = {"language": stt_res.language}
+        edit_kwargs = {"language": stt_res.language}
         if tone and tone != "default":
             edit_kwargs["tone"] = tone
         if llm_vocab:
@@ -205,17 +264,21 @@ def run_dictation_pipeline(
         final_text = edit_res.text
         used_fallback = edit_res.used_fallback
         fallback_reason = edit_res.fallback_reason
+        auto_edit_used = True
 
     injector.inject_text(final_text)
     return DictationOutcome(
         skipped=False,
         injected_text=final_text,
-        auto_edit_used=auto_edit_enabled,
+        auto_edit_used=auto_edit_used,
         used_fallback=used_fallback,
         fallback_reason=fallback_reason,
         tone=tone,
         tone_rule=tone_rule,
         whisper_prompt=whisper_prompt,
+        snippet_matched=(snip_match.mode != "none"),
+        snippet_mode=(snip_match.mode if snip_match.mode != "none" else None),
+        snippet_triggers=snip_match.matched_triggers,
     )
 
 
@@ -277,6 +340,7 @@ def run_app(args: argparse.Namespace) -> int:
             self._db = Database(args.db)
             self._vocab_repo = VocabularyRepository(self._db)
             self._tone_repo = ToneRulesRepository(self._db)
+            self._snippets_repo = SnippetRepository(self._db)
 
             self._captured_window = ActiveWindowInfo()
             self._captured_tone = ToneMatch(
@@ -523,6 +587,7 @@ def run_app(args: argparse.Namespace) -> int:
                     tone=tone_match.tone,
                     tone_rule=tone_match.rule_name,
                     vocabulary_repo=self._vocab_repo,
+                    snippets_repo=self._snippets_repo,
                     on_stage=_emit_stage,
                 )
                 if outcome.skipped:
@@ -533,9 +598,12 @@ def run_app(args: argparse.Namespace) -> int:
                 if outcome.used_fallback:
                     self.bridge.hud_state.emit("fallback", "Pasted (raw)")
                     self.bridge.toast.emit(
-                        "LocalFlow — Ollama Offline",
-                        f"Pasted raw STT text ({outcome.fallback_reason or 'LLM unavailable'}).",
+                        "LocalFlow — Fallback",
+                        f"Pasted raw text ({outcome.fallback_reason or 'LLM unavailable'}).",
                     )
+                elif outcome.snippet_mode == "exact":
+                    logger.info("Voice snippet pasted (exact): %s", ", ".join(outcome.snippet_triggers))
+                    self.bridge.hud_state.emit("done", "Snippet pasted")
                 else:
                     self.bridge.hud_state.emit("done", "Pasted" if outcome.auto_edit_used else "Pasted (raw)")
                 self._update_idle_status()
