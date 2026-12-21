@@ -14,14 +14,26 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from src.audio.devices import AudioDeviceError
 from src.audio.recorder import MicRecorder, MicRecorderConfig
 from src.llm.editor import AutoEditor
 from src.llm.ollama_client import OllamaClient, OllamaConfig
+from src.storage.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_DB_PATH,
+    AppConfig,
+    load_config,
+    save_config,
+)
+from src.storage.database import Database
+from src.storage.tone_rules import ToneMatch, ToneRulesRepository
+from src.storage.vocabulary import VocabularyRepository
 from src.stt.language import LanguageMode
 from src.stt.whisper_service import DEFAULT_MODEL_NAME, ComputeDevice, WhisperConfig, WhisperService
+from src.win32.active_window import ActiveWindowInfo, capture_active_window
 from src.win32.hotkeys import DEFAULT_HOTKEY, GlobalHotkeyListener, HotkeyMode, HotkeyStateMachine
 from src.win32.injector import InjectorConfig, TextInjector
 
@@ -124,6 +136,9 @@ class DictationOutcome:
     auto_edit_used: bool = False
     used_fallback: bool = False
     fallback_reason: str | None = None
+    tone: str = "default"
+    tone_rule: str = "Default"
+    whisper_prompt: str | None = None
 
 
 def run_dictation_pipeline(
@@ -134,20 +149,40 @@ def run_dictation_pipeline(
     injector: Any,
     language_mode: LanguageMode,
     auto_edit_enabled: bool = True,
+    tone: str = "default",
+    tone_rule: str = "Default",
+    vocabulary_repo: VocabularyRepository | None = None,
     on_stage: Callable[[str, str], None] | None = None,
 ) -> DictationOutcome:
-    """Execute Transcribe -> optional Auto-Edit -> Inject without needing Qt.
+    """Execute Transcribe (with vocab) -> optional Auto-Edit (with tone+vocab) -> Inject.
 
-    Note for Phases 4–5: custom vocabulary ``initial_prompt`` (Whisper) and exact
-    Voice Snippets run outside the ``auto_edit_enabled`` guard so both still work
-    in fast RAW mode.
+    Custom vocabulary ``initial_prompt`` runs OUTSIDE ``auto_edit_enabled`` so spelling
+    hints improve Whisper even in fast RAW mode. (Phase 5 exact Voice Snippets will also
+    sit outside the guard.)
     """
     if on_stage is not None:
         on_stage("transcribing", "Transcribing…")
 
-    stt_res = stt.transcribe(audio, language_mode=language_mode)
+    lang_hint = language_mode if language_mode in ("en", "fa") else None
+    whisper_prompt = (
+        vocabulary_repo.build_whisper_prompt(language=lang_hint)
+        if vocabulary_repo is not None
+        else None
+    )
+
+    if whisper_prompt:
+        stt_res = stt.transcribe(audio, language_mode=language_mode, initial_prompt=whisper_prompt)
+    else:
+        stt_res = stt.transcribe(audio, language_mode=language_mode)
+
     if stt_res.skipped or not stt_res.text:
-        return DictationOutcome(skipped=True, injected_text="")
+        return DictationOutcome(
+            skipped=True,
+            injected_text="",
+            tone=tone,
+            tone_rule=tone_rule,
+            whisper_prompt=whisper_prompt,
+        )
 
     final_text = stt_res.text
     used_fallback = False
@@ -156,7 +191,17 @@ def run_dictation_pipeline(
     if auto_edit_enabled:
         if on_stage is not None:
             on_stage("editing", "Editing…")
-        edit_res = editor.edit(stt_res.text, language=stt_res.language)
+        llm_vocab = (
+            vocabulary_repo.get_prompt_terms(language=stt_res.language)
+            if vocabulary_repo is not None
+            else None
+        )
+        edit_kwargs: dict[str, Any] = {"language": stt_res.language}
+        if tone and tone != "default":
+            edit_kwargs["tone"] = tone
+        if llm_vocab:
+            edit_kwargs["vocabulary"] = llm_vocab
+        edit_res = editor.edit(stt_res.text, **edit_kwargs)
         final_text = edit_res.text
         used_fallback = edit_res.used_fallback
         fallback_reason = edit_res.fallback_reason
@@ -168,6 +213,9 @@ def run_dictation_pipeline(
         auto_edit_used=auto_edit_enabled,
         used_fallback=used_fallback,
         fallback_reason=fallback_reason,
+        tone=tone,
+        tone_rule=tone_rule,
+        whisper_prompt=whisper_prompt,
     )
 
 
@@ -189,6 +237,32 @@ def run_app(args: argparse.Namespace) -> int:
         tray_status = Signal(str, str)
         toast = Signal(str, str)
 
+    def _resolve_initial_config(cli_args: argparse.Namespace) -> AppConfig:
+        cfg = load_config(cli_args.config)
+        if cli_args.profile is not None:
+            cfg.profile = cli_args.profile
+        if cli_args.language is not None:
+            cfg.language_mode = cli_args.language
+        if cli_args.hotkey is not None:
+            cfg.hotkey = cli_args.hotkey
+        if cli_args.hotkey_mode is not None:
+            cfg.hotkey_mode = cli_args.hotkey_mode
+        if cli_args.stt_model is not None:
+            cfg.stt_model = cli_args.stt_model
+        if cli_args.llm_model is not None:
+            cfg.llm_model = cli_args.llm_model
+        if cli_args.ollama_url is not None:
+            cfg.ollama_base_url = cli_args.ollama_url
+        if cli_args.mic_name is not None:
+            cfg.mic_name = cli_args.mic_name
+        if cli_args.mic_hostapi is not None:
+            cfg.mic_hostapi = cli_args.mic_hostapi
+        if cli_args.restore_delay_ms is not None:
+            cfg.clipboard_restore_delay_ms = cli_args.restore_delay_ms
+        if cli_args.no_llm or cli_args.no_auto_edit:
+            cfg.auto_edit_enabled = False
+        return cfg
+
     class _LocalFlowController:
         def __init__(self, qt_app: QApplication) -> None:
             self.qt_app = qt_app
@@ -198,18 +272,33 @@ def run_app(args: argparse.Namespace) -> int:
             self._recording = False
             self._shutting_down = False
 
-            self.language_mode: LanguageMode = args.language
-            self.hotkey_mode: HotkeyMode = args.hotkey_mode
-            self.profile_key: ResourceProfileKey = args.profile
-            self.auto_edit_enabled: bool = not (args.no_llm or args.no_auto_edit)
-            self.hotkey_spec: str = args.hotkey
+            self._config_path = args.config
+            self.app_config = _resolve_initial_config(args)
+            self._db = Database(args.db)
+            self._vocab_repo = VocabularyRepository(self._db)
+            self._tone_repo = ToneRulesRepository(self._db)
+
+            self._captured_window = ActiveWindowInfo()
+            self._captured_tone = ToneMatch(
+                tone="default",
+                rule_name="Default",
+                exe_name="",
+                window_title="",
+                matched_by="default",
+            )
+
+            self.language_mode: LanguageMode = self.app_config.language_mode  # type: ignore[assignment]
+            self.hotkey_mode: HotkeyMode = self.app_config.hotkey_mode  # type: ignore[assignment]
+            self.profile_key: ResourceProfileKey = self.app_config.profile  # type: ignore[assignment]
+            self.auto_edit_enabled: bool = self.app_config.auto_edit_enabled
+            self.hotkey_spec: str = self.app_config.hotkey
 
             whisper_cfg, ollama_cfg = build_configs_for_profile(
                 self.profile_key,
                 language_mode=self.language_mode,
-                stt_model=args.stt_model,
-                llm_model=args.llm_model,
-                ollama_base_url=args.ollama_url,
+                stt_model=self.app_config.stt_model,
+                llm_model=self.app_config.llm_model,
+                ollama_base_url=self.app_config.ollama_base_url,
             )
             self._stt = WhisperService(whisper_cfg)
             self._ollama_client = OllamaClient(ollama_cfg)
@@ -217,14 +306,14 @@ def run_app(args: argparse.Namespace) -> int:
             self._recorder = MicRecorder(
                 MicRecorderConfig(
                     sample_rate=16000,
-                    device_name=args.mic_name,
-                    device_hostapi=args.mic_hostapi,
+                    device_name=self.app_config.mic_name,
+                    device_hostapi=self.app_config.mic_hostapi,
                 ),
                 on_level=self._on_audio_level,
             )
             self._injector = TextInjector(
                 InjectorConfig(
-                    clipboard_restore_delay_ms=args.restore_delay_ms,
+                    clipboard_restore_delay_ms=self.app_config.clipboard_restore_delay_ms,
                 )
             )
 
@@ -274,13 +363,21 @@ def run_app(args: argparse.Namespace) -> int:
             self._update_idle_status()
             self._listener.start()
             logger.info(
-                "LocalFlow ready | hotkey=%s (%s) | profile=%s | lang=%s | restore_delay=%dms",
+                "LocalFlow ready | hotkey=%s (%s) | profile=%s | lang=%s | auto_edit=%s | restore_delay=%dms | vocab=%d",
                 self.hotkey_spec,
                 self.hotkey_mode,
                 self.profile_key,
                 self.language_mode,
-                args.restore_delay_ms,
+                "AI" if self.auto_edit_enabled else "RAW",
+                self.app_config.clipboard_restore_delay_ms,
+                len(self._vocab_repo.list_entries(enabled_only=True)),
             )
+
+        def _persist_config(self) -> None:
+            try:
+                save_config(self.app_config, self._config_path)
+            except Exception as exc:
+                logger.warning("Failed to persist config to %s: %s", self._config_path, exc)
 
         def _update_idle_status(self) -> None:
             prof = RESOURCE_PROFILES[self.profile_key].short_label
@@ -301,34 +398,42 @@ def run_app(args: argparse.Namespace) -> int:
         def set_auto_edit_enabled(self, enabled: bool) -> None:
             with self._state_lock:
                 self.auto_edit_enabled = bool(enabled)
+                self.app_config.auto_edit_enabled = self.auto_edit_enabled
             self.hud.set_auto_edit_enabled(self.auto_edit_enabled)
             self.tray.sync_auto_edit(self.auto_edit_enabled)
+            self._persist_config()
             self._update_idle_status()
             logger.info("Auto-Edit (AI Cleanup) set to %s.", "ON" if self.auto_edit_enabled else "OFF (RAW)")
 
         def set_language_mode(self, mode: str) -> None:
             self.language_mode = mode  # type: ignore[assignment]
+            self.app_config.language_mode = mode
             self.hud.set_language_mode(mode)
             self.tray.sync_language(mode)
+            self._persist_config()
             self._update_idle_status()
 
         def set_hotkey_mode(self, mode: str) -> None:
             self.hotkey_mode = mode  # type: ignore[assignment]
+            self.app_config.hotkey_mode = mode
             self._hotkey_sm.set_mode(self.hotkey_mode)
             self.tray.sync_hotkey_mode(mode)
+            self._persist_config()
 
         def set_profile(self, profile_key: str) -> None:
             key: ResourceProfileKey = profile_key  # type: ignore[assignment]
             if key not in RESOURCE_PROFILES:
                 return
             self.profile_key = key
+            self.app_config.profile = key
+            self._persist_config()
             spec = RESOURCE_PROFILES[key]
             whisper_cfg, ollama_cfg = build_configs_for_profile(
                 key,
                 language_mode=self.language_mode,
-                stt_model=args.stt_model,
-                llm_model=args.llm_model,
-                ollama_base_url=args.ollama_url,
+                stt_model=self.app_config.stt_model,
+                llm_model=self.app_config.llm_model,
+                ollama_base_url=self.app_config.ollama_base_url,
             )
             self.hud.set_profile_label(spec.short_label)
             self.tray.sync_profile(key)
@@ -349,10 +454,23 @@ def run_app(args: argparse.Namespace) -> int:
             threading.Thread(target=_swap_worker, daemon=True, name="localflow-profile-swap").start()
 
         def _on_hotkey_start(self) -> None:
+            # Capture active foreground window at RECORDING START (not paste time).
+            window_info = capture_active_window()
+            tone_match = self._tone_repo.match_tone(window_info)
             with self._state_lock:
                 if self._shutting_down or self._recording or self._busy:
                     return
                 self._recording = True
+                self._captured_window = window_info
+                self._captured_tone = tone_match
+            logger.info(
+                "Context captured at start: exe=%s | title=%r | tone=%s (rule=%s, by=%s)",
+                window_info.exe_name or "(none)",
+                window_info.window_title,
+                tone_match.tone,
+                tone_match.rule_name,
+                tone_match.matched_by,
+            )
 
             def _start_mic() -> None:
                 try:
@@ -388,10 +506,12 @@ def run_app(args: argparse.Namespace) -> int:
                     editor = self._editor
                     lang_mode = self.language_mode
                     use_llm = self.auto_edit_enabled
+                    tone_match = self._captured_tone
 
                 def _emit_stage(stage: str, label: str) -> None:
                     self.bridge.hud_state.emit(stage, label)
-                    self.bridge.tray_status.emit(stage, label)
+                    tray_label = f"{label} ({tone_match.tone})" if stage == "editing" else label
+                    self.bridge.tray_status.emit(stage, tray_label)
 
                 outcome = run_dictation_pipeline(
                     audio,
@@ -400,6 +520,9 @@ def run_app(args: argparse.Namespace) -> int:
                     injector=self._injector,
                     language_mode=lang_mode,
                     auto_edit_enabled=use_llm,
+                    tone=tone_match.tone,
+                    tone_rule=tone_match.rule_name,
+                    vocabulary_repo=self._vocab_repo,
                     on_stage=_emit_stage,
                 )
                 if outcome.skipped:
@@ -449,6 +572,10 @@ def run_app(args: argparse.Namespace) -> int:
                 client.close()
             except Exception:
                 pass
+            try:
+                self._db.close()
+            except Exception:
+                pass
             self.hud.hide()
             self.tray.hide()
             self.qt_app.quit()
@@ -471,36 +598,38 @@ def run_app(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="LocalFlow Phase 3 system-wide dictation app")
-    parser.add_argument("--hotkey", type=str, default=DEFAULT_HOTKEY, help="Global hotkey (default: right_ctrl)")
+    parser = argparse.ArgumentParser(description="LocalFlow system-wide dictation app")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="JSON config path")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path")
+    parser.add_argument("--hotkey", type=str, default=None, help="Override global hotkey (default: right_ctrl)")
     parser.add_argument(
         "--hotkey-mode",
         choices=("push_to_talk", "toggle"),
-        default="push_to_talk",
-        help="Push-to-Talk or Toggle mode",
+        default=None,
+        help="Override Push-to-Talk or Toggle mode",
     )
     parser.add_argument(
         "--profile",
         choices=("eco", "fast_gpu", "zero_vram"),
-        default="eco",
-        help="Resource profile (default: eco ~1.0 GB peak VRAM)",
+        default=None,
+        help="Override resource profile (default: eco ~1.0 GB peak VRAM)",
     )
     parser.add_argument(
         "--language",
         choices=("auto_en_fa", "en", "fa"),
-        default="auto_en_fa",
-        help="Language mode restricted to EN/FA",
+        default=None,
+        help="Override language mode restricted to EN/FA",
     )
-    parser.add_argument("--stt-model", type=str, default=DEFAULT_MODEL_NAME)
-    parser.add_argument("--llm-model", type=str, default="qwen3:1.7b")
-    parser.add_argument("--ollama-url", type=str, default="http://localhost:11434")
+    parser.add_argument("--stt-model", type=str, default=None)
+    parser.add_argument("--llm-model", type=str, default=None)
+    parser.add_argument("--ollama-url", type=str, default=None)
     parser.add_argument("--mic-name", type=str, default=None, help="Preferred mic name")
     parser.add_argument("--mic-hostapi", type=str, default=None, help="Preferred mic host API")
     parser.add_argument(
         "--restore-delay-ms",
         type=int,
-        default=200,
-        help="Delay before restoring clipboard (default: 200ms for Electron apps)",
+        default=None,
+        help="Override clipboard restore delay (default: 200ms for Electron apps)",
     )
     parser.add_argument(
         "--no-auto-edit",

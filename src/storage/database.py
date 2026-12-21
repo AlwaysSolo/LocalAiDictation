@@ -1,0 +1,146 @@
+"""Thread-safe local SQLite database manager (schema v1)."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+
+from src.storage.config import DEFAULT_DB_PATH
+
+SCHEMA_VERSION = 1
+
+_SCHEMA_V1_SQL = """
+CREATE TABLE IF NOT EXISTS settings_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tone_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    exe_pattern TEXT NOT NULL DEFAULT '',
+    title_pattern TEXT NOT NULL DEFAULT '',
+    tone TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vocabulary (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    term TEXT NOT NULL,
+    term_norm TEXT NOT NULL UNIQUE,
+    language TEXT NOT NULL DEFAULT 'both',
+    notes TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+"""
+
+# (name, exe_pattern, title_pattern, tone, priority)
+DEFAULT_TONE_RULES: tuple[tuple[str, str, str, str, int], ...] = (
+    # Technical (highest specificity so coding apps beat browser title heuristics).
+    ("VS Code", "code.exe", "", "technical", 10),
+    ("Cursor", "cursor.exe", "", "technical", 10),
+    ("PyCharm", "pycharm64.exe,pycharm.exe", "", "technical", 10),
+    ("Windows Terminal", "windowsterminal.exe,powershell.exe,pwsh.exe,cmd.exe", "", "technical", 15),
+    ("GitHub Web", "", "github", "technical", 35),
+    ("GitLab Web", "", "gitlab", "technical", 35),
+    ("Stack Overflow Web", "", "stack overflow", "technical", 35),
+    # Casual chat apps (desktop + browser web apps).
+    ("WhatsApp", "whatsapp.root.exe,whatsapp.exe", "", "casual", 20),
+    ("Discord", "discord.exe", "", "casual", 20),
+    ("Slack", "slack.exe", "", "casual", 20),
+    ("Telegram", "telegram.exe", "", "casual", 20),
+    ("WhatsApp Web", "", "whatsapp", "casual", 40),
+    ("Discord Web", "", "discord", "casual", 40),
+    ("Slack Web", "", "slack", "casual", 40),
+    ("Telegram Web", "", "telegram", "casual", 40),
+    # Professional email/docs apps (desktop + browser web apps).
+    ("Outlook", "outlook.exe,olk.exe", "", "professional", 25),
+    ("Microsoft Word", "winword.exe", "", "professional", 25),
+    ("Microsoft Teams", "ms-teams.exe,teams.exe", "", "professional", 25),
+    ("Gmail Web", "", "gmail", "professional", 45),
+    ("Outlook Web", "", "outlook", "professional", 45),
+    ("LinkedIn Web", "", "linkedin", "professional", 45),
+)
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(UTC).isoformat()
+
+
+class Database:
+    """Manages LocalFlow's local SQLite connection, schema migrations, and seeding."""
+
+    def __init__(self, path: Path | str = DEFAULT_DB_PATH) -> None:
+        self._raw_path = str(path)
+        self._is_memory = self._raw_path == ":memory:"
+        if not self._is_memory:
+            Path(self._raw_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self._raw_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self.initialize()
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    @property
+    def path(self) -> str:
+        return self._raw_path
+
+    def initialize(self) -> None:
+        """Apply schema v1 DDL and seed default tone rules exactly once."""
+        with self._lock:
+            if not self._is_memory:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(_SCHEMA_V1_SQL)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO settings_meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            seeded_row = self._conn.execute(
+                "SELECT value FROM settings_meta WHERE key = 'tone_rules_seeded'"
+            ).fetchone()
+            if seeded_row is None:
+                now = utc_now_iso()
+                self._conn.executemany(
+                    """
+                    INSERT INTO tone_rules
+                        (name, exe_pattern, title_pattern, tone, priority, enabled, is_builtin, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1, 1, ?)
+                    """,
+                    [(n, exe, title, tone, prio, now) for n, exe, title, tone, prio in DEFAULT_TONE_RULES],
+                )
+                self._conn.execute(
+                    "INSERT INTO settings_meta (key, value) VALUES ('tone_rules_seeded', '1')"
+                )
+            self._conn.commit()
+
+    def get_schema_version(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            return int(row["value"]) if row is not None else 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> Database:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()

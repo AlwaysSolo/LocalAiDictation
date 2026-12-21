@@ -20,9 +20,9 @@ BASE_SYSTEM_PROMPT = (
 
 _TONE_HINTS: dict[str, str] = {
     "default": "",
-    "casual": "Tone: relaxed and conversational.",
-    "professional": "Tone: polite, clear, and professional.",
-    "technical": "Tone: concise and technical; preserve code/API casing.",
+    "casual": "Tone: casual and friendly (for Farsi, keep natural colloquial phrasing).",
+    "professional": "Tone: polite, clear, and professional (for Farsi, keep respectful wording).",
+    "technical": "Tone: concise and technical; keep code, identifiers, and API casing exact.",
 }
 
 # Tight EN + FA few-shot examples keep KV-cache small while steering qwen3:1.7b reliably.
