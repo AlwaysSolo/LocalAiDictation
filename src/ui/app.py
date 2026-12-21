@@ -30,6 +30,7 @@ from src.storage.config import (
     save_config,
 )
 from src.storage.database import Database
+from src.storage.meetings import MeetingRepository
 from src.storage.snippets import SnippetRepository
 from src.storage.tone_rules import ToneMatch, ToneRulesRepository
 from src.storage.vocabulary import VocabularyRepository
@@ -341,6 +342,9 @@ def run_app(args: argparse.Namespace) -> int:
             self._vocab_repo = VocabularyRepository(self._db)
             self._tone_repo = ToneRulesRepository(self._db)
             self._snippets_repo = SnippetRepository(self._db)
+            self._meetings_repo = MeetingRepository(self._db)
+            self._notetaker: Any | None = None
+            self._meeting_busy = False
 
             self._captured_window = ActiveWindowInfo()
             self._captured_tone = ToneMatch(
@@ -416,6 +420,7 @@ def run_app(args: argparse.Namespace) -> int:
             )
 
             self.tray.toggle_recording_requested.connect(self._toggle_from_tray)
+            self.tray.open_notetaker_requested.connect(self.open_notetaker)
             self.tray.auto_edit_toggled.connect(self.set_auto_edit_enabled)
             self.tray.language_selected.connect(self.set_language_mode)
             self.tray.hotkey_mode_selected.connect(self.set_hotkey_mode)
@@ -446,7 +451,41 @@ def run_app(args: argparse.Namespace) -> int:
         def _update_idle_status(self) -> None:
             prof = RESOURCE_PROFILES[self.profile_key].short_label
             mode_badge = "AI" if self.auto_edit_enabled else "RAW"
-            self.bridge.tray_status.emit("idle", f"Ready • {prof} • {self.language_mode} • {mode_badge}")
+            if self._meeting_busy:
+                self.bridge.tray_status.emit("recording", f"Meeting active • {prof}")
+            else:
+                self.bridge.tray_status.emit("idle", f"Ready • {prof} • {self.language_mode} • {mode_badge}")
+
+        def _on_meeting_busy_changed(self, busy: bool) -> None:
+            with self._state_lock:
+                self._meeting_busy = bool(busy)
+            self._update_idle_status()
+
+        def open_notetaker(self) -> None:
+            if self._notetaker is None:
+                from src.ui.notetaker import MeetingNotetakerWindow
+
+                def _get_whisper_prompt() -> str | None:
+                    lang_hint = self.language_mode if self.language_mode in ("en", "fa") else None
+                    return self._vocab_repo.build_whisper_prompt(language=lang_hint)
+
+                self._notetaker = MeetingNotetakerWindow(
+                    meetings_repo=self._meetings_repo,
+                    get_stt=lambda: self._stt,
+                    get_ollama_client=lambda: self._ollama_client,
+                    get_language_mode=lambda: self.language_mode,
+                    get_whisper_prompt=_get_whisper_prompt,
+                    get_mic_config=lambda: (self.app_config.mic_name, self.app_config.mic_hostapi),
+                )
+                self._notetaker.busy_changed.connect(self._on_meeting_busy_changed)
+                self._notetaker.notify_requested.connect(
+                    lambda title, body: self.bridge.toast.emit(title, body)
+                )
+            else:
+                self._notetaker.refresh_meetings()
+            self._notetaker.show()
+            self._notetaker.raise_()
+            self._notetaker.activateWindow()
 
         def _on_audio_level(self, rms: float) -> None:
             self.bridge.audio_level.emit(rms)
@@ -524,9 +563,21 @@ def run_app(args: argparse.Namespace) -> int:
             with self._state_lock:
                 if self._shutting_down or self._recording or self._busy:
                     return
-                self._recording = True
-                self._captured_window = window_info
-                self._captured_tone = tone_match
+                if self._meeting_busy:
+                    meeting_paused = True
+                else:
+                    meeting_paused = False
+                    self._recording = True
+                    self._captured_window = window_info
+                    self._captured_tone = tone_match
+            if meeting_paused:
+                self._hotkey_sm.force_idle()
+                self.bridge.hud_state.emit("skipped", "Paused (meeting)")
+                self.bridge.toast.emit(
+                    "LocalFlow — Dictation Paused",
+                    "Global dictation is paused while Meeting Notetaker is recording or processing.",
+                )
+                return
             logger.info(
                 "Context captured at start: exe=%s | title=%r | tone=%s (rule=%s, by=%s)",
                 window_info.exe_name or "(none)",
@@ -626,6 +677,12 @@ def run_app(args: argparse.Namespace) -> int:
                 client = self._ollama_client
 
             self._listener.stop()
+            if self._notetaker is not None:
+                try:
+                    self._notetaker.force_stop_for_shutdown()
+                    self._notetaker.hide()
+                except Exception:
+                    pass
             if self._recorder.is_recording:
                 try:
                     self._recorder.stop()

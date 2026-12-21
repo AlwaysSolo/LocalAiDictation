@@ -50,7 +50,8 @@ def test_database_migrates_v1_to_v2_non_destructively(tmp_path: Path) -> None:
     conn.close()
 
     with Database(db_file) as db:
-        assert db.get_schema_version() == SCHEMA_VERSION == 2
+        assert db.get_schema_version() == SCHEMA_VERSION
+        assert db.get_schema_version() >= 2
         # Existing v1 data MUST remain intact.
         tones = ToneRulesRepository(db).list_rules()
         assert [t.name for t in tones] == ["CustomApp"]

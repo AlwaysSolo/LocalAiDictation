@@ -1,4 +1,4 @@
-"""Thread-safe local SQLite database manager (schema v1)."""
+"""Thread-safe local SQLite database manager (schema v3)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.storage.config import DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1_SQL = """
 CREATE TABLE IF NOT EXISTS settings_meta (
@@ -51,6 +51,46 @@ CREATE TABLE IF NOT EXISTS snippets (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+"""
+
+_SCHEMA_V3_SQL = """
+CREATE TABLE IF NOT EXISTS meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    language TEXT NOT NULL DEFAULT 'en',
+    transcript_md TEXT NOT NULL DEFAULT '',
+    summary_md TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'completed'
+);
+"""
+
+_SCHEMA_V3_FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
+    title,
+    transcript_md,
+    summary_md,
+    content='meetings',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS meetings_ai AFTER INSERT ON meetings BEGIN
+    INSERT INTO meetings_fts(rowid, title, transcript_md, summary_md)
+    VALUES (new.id, new.title, new.transcript_md, new.summary_md);
+END;
+
+CREATE TRIGGER IF NOT EXISTS meetings_ad AFTER DELETE ON meetings BEGIN
+    INSERT INTO meetings_fts(meetings_fts, rowid, title, transcript_md, summary_md)
+    VALUES ('delete', old.id, old.title, old.transcript_md, old.summary_md);
+END;
+
+CREATE TRIGGER IF NOT EXISTS meetings_au AFTER UPDATE ON meetings BEGIN
+    INSERT INTO meetings_fts(meetings_fts, rowid, title, transcript_md, summary_md)
+    VALUES ('delete', old.id, old.title, old.transcript_md, old.summary_md);
+    INSERT INTO meetings_fts(rowid, title, transcript_md, summary_md)
+    VALUES (new.id, new.title, new.transcript_md, new.summary_md);
+END;
 """
 
 # (name, exe_pattern, title_pattern, tone, priority)
@@ -98,6 +138,7 @@ class Database:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._raw_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._has_meetings_fts = False
         self.initialize()
 
     @property
@@ -112,8 +153,19 @@ class Database:
     def path(self) -> str:
         return self._raw_path
 
+    @property
+    def has_meetings_fts(self) -> bool:
+        return self._has_meetings_fts
+
+    def _ensure_meetings_fts_locked(self) -> bool:
+        try:
+            self._conn.executescript(_SCHEMA_V3_FTS_SQL)
+            return True
+        except sqlite3.OperationalError:
+            return False
+
     def initialize(self) -> None:
-        """Apply incremental SQLite migrations (v1 -> v2) non-destructively."""
+        """Apply incremental SQLite migrations (v1 -> v2 -> v3) non-destructively."""
         with self._lock:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -136,6 +188,19 @@ class Database:
                     "INSERT OR REPLACE INTO settings_meta (key, value) VALUES ('schema_version', '2')"
                 )
                 current_version = 2
+
+            if current_version < 3:
+                self._conn.executescript(_SCHEMA_V3_SQL)
+                self._has_meetings_fts = self._ensure_meetings_fts_locked()
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings_meta (key, value) VALUES ('schema_version', '3')"
+                )
+                current_version = 3
+            else:
+                row = self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meetings_fts'"
+                ).fetchone()
+                self._has_meetings_fts = row is not None
 
             seeded_row = self._conn.execute(
                 "SELECT value FROM settings_meta WHERE key = 'tone_rules_seeded'"

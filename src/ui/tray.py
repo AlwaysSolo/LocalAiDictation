@@ -55,6 +55,7 @@ class LocalFlowTray(QSystemTrayIcon):
     """System tray controller exposing language, hotkey mode, and resource profile toggles."""
 
     toggle_recording_requested = Signal()
+    open_notetaker_requested = Signal()
     auto_edit_toggled = Signal(bool)
     language_selected = Signal(str)
     hotkey_mode_selected = Signal(str)
@@ -86,6 +87,10 @@ class LocalFlowTray(QSystemTrayIcon):
         self._toggle_action = QAction("Start / Stop Recording", self._menu)
         self._toggle_action.triggered.connect(self.toggle_recording_requested.emit)
         self._menu.addAction(self._toggle_action)
+
+        self._notetaker_action = QAction("Open Meeting Notetaker", self._menu)
+        self._notetaker_action.triggered.connect(self.open_notetaker_requested.emit)
+        self._menu.addAction(self._notetaker_action)
         self._menu.addSeparator()
 
         # Prominent Auto-Edit (LLM cleanup) toggle: checked = AI cleanup, unchecked = Raw/Fast mode.
