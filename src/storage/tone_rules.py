@@ -112,6 +112,60 @@ class ToneRulesRepository:
             ).fetchone()
         return _row_to_rule(row)
 
+    def update_rule(
+        self,
+        rule_id: int,
+        *,
+        name: str | None = None,
+        tone: str | None = None,
+        exe_pattern: str | None = None,
+        title_pattern: str | None = None,
+        priority: int | None = None,
+        enabled: bool | None = None,
+    ) -> ToneRule:
+        with self._db.lock:
+            existing_row = self._db.connection.execute(
+                "SELECT * FROM tone_rules WHERE id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            if existing_row is None:
+                raise ValueError(f"Tone rule ID {rule_id} not found.")
+            existing = _row_to_rule(existing_row)
+            new_name = existing.name if name is None else name.strip()
+            if not new_name:
+                raise ValueError("Tone rule name cannot be empty.")
+            new_exe = existing.exe_pattern if exe_pattern is None else exe_pattern.strip()
+            new_title = existing.title_pattern if title_pattern is None else title_pattern.strip()
+            if not new_exe and not new_title:
+                raise ValueError("Provide at least one exe_pattern or title_pattern.")
+            new_tone = existing.tone if tone is None else _normalize_tone(tone)
+            new_priority = existing.priority if priority is None else int(priority)
+            new_enabled = existing.enabled if enabled is None else bool(enabled)
+
+            self._db.connection.execute(
+                """
+                UPDATE tone_rules
+                SET name = ?, exe_pattern = ?, title_pattern = ?,
+                    tone = ?, priority = ?, enabled = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_exe,
+                    new_title,
+                    new_tone,
+                    new_priority,
+                    1 if new_enabled else 0,
+                    int(rule_id),
+                ),
+            )
+            self._db.connection.commit()
+            updated = self._db.connection.execute(
+                "SELECT * FROM tone_rules WHERE id = ?",
+                (int(rule_id),),
+            ).fetchone()
+        return _row_to_rule(updated)
+
     def set_enabled(self, rule_id: int, enabled: bool) -> bool:
         with self._db.lock:
             cur = self._db.connection.execute(

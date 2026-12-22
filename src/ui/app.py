@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -21,6 +22,7 @@ from src.audio.devices import AudioDeviceError
 from src.audio.recorder import MicRecorder, MicRecorderConfig
 from src.llm.editor import AutoEditor
 from src.llm.ollama_client import OllamaClient, OllamaConfig
+from src.llm.openrouter_client import OpenRouterClient, OpenRouterConfig
 from src.llm.snippet_matcher import match_snippets, restore_placeholders
 from src.storage.config import (
     DEFAULT_CONFIG_PATH,
@@ -108,26 +110,46 @@ def build_configs_for_profile(
     stt_model: str = DEFAULT_MODEL_NAME,
     llm_model: str = "qwen3:1.7b",
     ollama_base_url: str = "http://localhost:11434",
+    stt_idle_unload_seconds: float | None = None,
+    llm_keep_alive: str | None = None,
 ) -> tuple[WhisperConfig, OllamaConfig]:
     """Construct synchronized Whisper and Ollama configs for the given profile."""
     spec = RESOURCE_PROFILES[profile_key]
+    unload_s = spec.stt_idle_unload_s if stt_idle_unload_seconds is None else (
+        None if stt_idle_unload_seconds <= 0 else float(stt_idle_unload_seconds)
+    )
+    keep_alive = spec.llm_keep_alive if llm_keep_alive is None else llm_keep_alive
     whisper_cfg = WhisperConfig(
         model_name=stt_model,
         device=spec.stt_device,
         compute_type=spec.stt_compute_type,
         cpu_threads=spec.stt_cpu_threads,
         language_mode=language_mode,
-        idle_unload_seconds=spec.stt_idle_unload_s,
+        idle_unload_seconds=unload_s,
     )
     ollama_cfg = OllamaConfig(
         base_url=ollama_base_url,
         model=llm_model,
-        keep_alive=spec.llm_keep_alive,
+        keep_alive=keep_alive,
         num_ctx=2048,
         num_gpu=spec.llm_num_gpu,
         timeout_s=spec.llm_timeout_s,
     )
     return whisper_cfg, ollama_cfg
+
+
+def build_llm_client(app_config: AppConfig, ollama_cfg: OllamaConfig) -> OllamaClient | OpenRouterClient:
+    """Create either the default local ``OllamaClient`` or optional ``OpenRouterClient``."""
+    if app_config.llm_provider == "openrouter":
+        return OpenRouterClient(
+            OpenRouterConfig(
+                base_url=app_config.openrouter_base_url,
+                api_key=app_config.openrouter_api_key,
+                model=app_config.openrouter_model,
+                timeout_s=15.0,
+            )
+        )
+    return OllamaClient(ollama_cfg)
 
 
 @dataclass(frozen=True)
@@ -145,6 +167,9 @@ class DictationOutcome:
     snippet_matched: bool = False
     snippet_mode: str | None = None
     snippet_triggers: tuple[str, ...] = ()
+    stt_warning: str | None = None
+    edit_latency_s: float = 0.0
+    edit_model: str = ""
 
 
 def run_dictation_pipeline(
@@ -183,6 +208,8 @@ def run_dictation_pipeline(
     else:
         stt_res = stt.transcribe(audio, language_mode=language_mode)
 
+    stt_warning = getattr(stt_res, "warning", None)
+
     if stt_res.skipped or not stt_res.text:
         return DictationOutcome(
             skipped=True,
@@ -190,6 +217,7 @@ def run_dictation_pipeline(
             tone=tone,
             tone_rule=tone_rule,
             whisper_prompt=whisper_prompt,
+            stt_warning=stt_warning,
         )
 
     enabled_snippets = (
@@ -212,12 +240,15 @@ def run_dictation_pipeline(
             snippet_matched=True,
             snippet_mode="exact",
             snippet_triggers=snip_match.matched_triggers,
+            stt_warning=stt_warning,
         )
 
     final_text = stt_res.text
     used_fallback = False
     fallback_reason: str | None = None
     auto_edit_used = False
+    edit_latency_s = 0.0
+    edit_model = ""
 
     if snip_match.mode == "inline":
         if auto_edit_enabled:
@@ -234,6 +265,8 @@ def run_dictation_pipeline(
             if llm_vocab:
                 edit_kwargs["vocabulary"] = llm_vocab
             edit_res = editor.edit(snip_match.text_for_llm, **edit_kwargs)
+            edit_latency_s = float(getattr(edit_res, "latency_s", 0.0))
+            edit_model = str(getattr(edit_res, "model", ""))
             restored, missing = restore_placeholders(edit_res.text, snip_match.placeholders)
             if missing:
                 # Safe fallback: LLM dropped a placeholder token; keep raw text + exact expansions.
@@ -262,6 +295,8 @@ def run_dictation_pipeline(
         if llm_vocab:
             edit_kwargs["vocabulary"] = llm_vocab
         edit_res = editor.edit(stt_res.text, **edit_kwargs)
+        edit_latency_s = float(getattr(edit_res, "latency_s", 0.0))
+        edit_model = str(getattr(edit_res, "model", ""))
         final_text = edit_res.text
         used_fallback = edit_res.used_fallback
         fallback_reason = edit_res.fallback_reason
@@ -280,6 +315,9 @@ def run_dictation_pipeline(
         snippet_matched=(snip_match.mode != "none"),
         snippet_mode=(snip_match.mode if snip_match.mode != "none" else None),
         snippet_triggers=snip_match.matched_triggers,
+        stt_warning=stt_warning,
+        edit_latency_s=edit_latency_s,
+        edit_model=edit_model,
     )
 
 
@@ -293,13 +331,15 @@ def run_app(args: argparse.Namespace) -> int:
     from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
     from src.ui.hud import FloatingHUD
+    from src.ui.notifications import NotificationManager
     from src.ui.tray import LocalFlowTray
 
     class _AppBridge(QObject):
         hud_state = Signal(str, str)
         audio_level = Signal(float)
         tray_status = Signal(str, str)
-        toast = Signal(str, str)
+        tray_telemetry = Signal(str)
+        toast = Signal(str, str, str)
 
     def _resolve_initial_config(cli_args: argparse.Namespace) -> AppConfig:
         cfg = load_config(cli_args.config)
@@ -344,7 +384,14 @@ def run_app(args: argparse.Namespace) -> int:
             self._snippets_repo = SnippetRepository(self._db)
             self._meetings_repo = MeetingRepository(self._db)
             self._notetaker: Any | None = None
+            self._settings_win: Any | None = None
             self._meeting_busy = False
+            self._hotkey_detecting = False
+            self._notifier = NotificationManager(
+                emit_toast=lambda title, body, sev: self.bridge.toast.emit(title, body, sev),
+                emit_hud=lambda state, label: self.bridge.hud_state.emit(state, label),
+                cooldown_s=30.0,
+            )
 
             self._captured_window = ActiveWindowInfo()
             self._captured_tone = ToneMatch(
@@ -367,9 +414,11 @@ def run_app(args: argparse.Namespace) -> int:
                 stt_model=self.app_config.stt_model,
                 llm_model=self.app_config.llm_model,
                 ollama_base_url=self.app_config.ollama_base_url,
+                stt_idle_unload_seconds=self.app_config.stt_idle_unload_seconds,
+                llm_keep_alive=self.app_config.llm_keep_alive,
             )
             self._stt = WhisperService(whisper_cfg)
-            self._ollama_client = OllamaClient(ollama_cfg)
+            self._ollama_client = build_llm_client(self.app_config, ollama_cfg)
             self._editor = AutoEditor(self._ollama_client)
             self._recorder = MicRecorder(
                 MicRecorderConfig(
@@ -410,27 +459,45 @@ def run_app(args: argparse.Namespace) -> int:
             self._wire_signals()
 
         def _wire_signals(self) -> None:
+            def _show_toast(title: str, body: str, severity: str) -> None:
+                icon = (
+                    QSystemTrayIcon.MessageIcon.Critical
+                    if severity == "error"
+                    else QSystemTrayIcon.MessageIcon.Information
+                    if severity == "info"
+                    else QSystemTrayIcon.MessageIcon.Warning
+                )
+                self.tray.showMessage(title, body, icon, 3500)
+
             self.bridge.hud_state.connect(self.hud.set_state)
             self.bridge.audio_level.connect(self.hud.set_audio_level)
             self.bridge.tray_status.connect(self.tray.update_status)
-            self.bridge.toast.connect(
-                lambda title, body: self.tray.showMessage(
-                    title, body, QSystemTrayIcon.MessageIcon.Warning, 3000
-                )
-            )
+            self.bridge.tray_telemetry.connect(self.tray.update_telemetry)
+            self.bridge.toast.connect(_show_toast)
 
             self.tray.toggle_recording_requested.connect(self._toggle_from_tray)
             self.tray.open_notetaker_requested.connect(self.open_notetaker)
+            self.tray.open_settings_requested.connect(self.open_settings)
             self.tray.auto_edit_toggled.connect(self.set_auto_edit_enabled)
             self.tray.language_selected.connect(self.set_language_mode)
             self.tray.hotkey_mode_selected.connect(self.set_hotkey_mode)
             self.tray.profile_selected.connect(self.set_profile)
             self.tray.quit_requested.connect(self.shutdown)
 
+            self._telemetry_timer = QTimer(self.qt_app)
+            self._telemetry_timer.setInterval(3000)
+            self._telemetry_timer.timeout.connect(self._emit_telemetry)
+
         def start(self) -> None:
             self.tray.show()
             self._update_idle_status()
-            self._listener.start()
+            self._emit_telemetry()
+            self._telemetry_timer.start()
+            try:
+                self._listener.start()
+            except Exception as exc:
+                logger.exception("Global hotkey listener failed to start: %s", exc)
+                self._notifier.notify_hotkey_error(str(exc))
             logger.info(
                 "LocalFlow ready | hotkey=%s (%s) | profile=%s | lang=%s | auto_edit=%s | restore_delay=%dms | vocab=%d",
                 self.hotkey_spec,
@@ -448,6 +515,27 @@ def run_app(args: argparse.Namespace) -> int:
             except Exception as exc:
                 logger.warning("Failed to persist config to %s: %s", self._config_path, exc)
 
+        def _format_telemetry(self) -> str:
+            with self._state_lock:
+                stt = self._stt
+                prof = RESOURCE_PROFILES[self.profile_key].short_label
+                if not self.auto_edit_enabled:
+                    llm_name = "OFF (RAW)"
+                elif self.app_config.llm_provider == "openrouter":
+                    llm_name = f"OpenRouter ({self.app_config.openrouter_model})"
+                else:
+                    llm_name = self.app_config.llm_model
+            if stt.is_loaded:
+                dev = stt.device_used or stt.config.device
+                ct = stt.compute_type_used or stt.config.compute_type
+                stt_status = f"STT loaded ({dev}/{ct})"
+            else:
+                stt_status = "STT idle (0 MB VRAM)"
+            return f"{prof} • {stt_status} • LLM: {llm_name}"
+
+        def _emit_telemetry(self) -> None:
+            self.bridge.tray_telemetry.emit(self._format_telemetry())
+
         def _update_idle_status(self) -> None:
             prof = RESOURCE_PROFILES[self.profile_key].short_label
             mode_badge = "AI" if self.auto_edit_enabled else "RAW"
@@ -455,6 +543,7 @@ def run_app(args: argparse.Namespace) -> int:
                 self.bridge.tray_status.emit("recording", f"Meeting active • {prof}")
             else:
                 self.bridge.tray_status.emit("idle", f"Ready • {prof} • {self.language_mode} • {mode_badge}")
+            self._emit_telemetry()
 
         def _on_meeting_busy_changed(self, busy: bool) -> None:
             with self._state_lock:
@@ -476,16 +565,136 @@ def run_app(args: argparse.Namespace) -> int:
                     get_language_mode=lambda: self.language_mode,
                     get_whisper_prompt=_get_whisper_prompt,
                     get_mic_config=lambda: (self.app_config.mic_name, self.app_config.mic_hostapi),
+                    get_default_loopback=lambda: self.app_config.loopback_device_name,
                 )
                 self._notetaker.busy_changed.connect(self._on_meeting_busy_changed)
                 self._notetaker.notify_requested.connect(
-                    lambda title, body: self.bridge.toast.emit(title, body)
+                    lambda title, body: self.bridge.toast.emit(title, body, "warning")
                 )
             else:
                 self._notetaker.refresh_meetings()
             self._notetaker.show()
             self._notetaker.raise_()
             self._notetaker.activateWindow()
+
+        def open_settings(self) -> None:
+            if self._settings_win is None:
+                from src.ui.settings_window import SettingsWindow
+
+                self._settings_win = SettingsWindow(
+                    config=self.app_config,
+                    tone_repo=self._tone_repo,
+                    vocab_repo=self._vocab_repo,
+                    snippets_repo=self._snippets_repo,
+                    get_telemetry=self._format_telemetry,
+                    on_detect_mode_changed=self._set_hotkey_detecting,
+                    use_global_hook_for_detect=True,
+                )
+                self._settings_win.config_applied.connect(self.apply_settings)
+            else:
+                self._settings_win.load_from_config(self.app_config)
+                self._settings_win.refresh_audio_devices()
+                self._settings_win.refresh_tone_rules()
+                self._settings_win.refresh_vocabulary()
+                self._settings_win.refresh_snippets()
+            self._settings_win.show()
+            self._settings_win.raise_()
+            self._settings_win.activateWindow()
+
+        def _on_detected_key(self, key_name: str, is_press: bool) -> None:
+            win = self._settings_win
+            if win is not None:
+                win.enqueue_detected_key(key_name, is_press)
+
+        def _set_hotkey_detecting(self, active: bool) -> None:
+            with self._state_lock:
+                self._hotkey_detecting = bool(active)
+            if active:
+                self._listener.set_key_interceptor(self._on_detected_key)
+                self._hotkey_sm.force_idle()
+            else:
+                self._listener.set_key_interceptor(None)
+
+        def apply_settings(self, new_cfg: AppConfig) -> None:
+            """Apply Settings changes live to tray, HUD, hotkeys, audio, and models."""
+            old_cfg = self.app_config
+            if new_cfg.hotkey != old_cfg.hotkey:
+                try:
+                    self._hotkey_sm.set_hotkey(new_cfg.hotkey)
+                    self.hotkey_spec = new_cfg.hotkey
+                    self.tray.sync_hotkey_label(_pretty_hotkey(new_cfg.hotkey))
+                except ValueError as exc:
+                    self._notifier.notify_hotkey_error(str(exc))
+                    return
+
+            self.app_config = new_cfg
+            self.language_mode = new_cfg.language_mode  # type: ignore[assignment]
+            self.hotkey_mode = new_cfg.hotkey_mode  # type: ignore[assignment]
+            self.profile_key = new_cfg.profile  # type: ignore[assignment]
+            self.auto_edit_enabled = new_cfg.auto_edit_enabled
+            self._hotkey_sm.set_mode(self.hotkey_mode)
+
+            self.hud.set_language_mode(self.language_mode)
+            self.hud.set_profile_label(RESOURCE_PROFILES[self.profile_key].short_label)
+            self.hud.set_auto_edit_enabled(self.auto_edit_enabled)
+            self.tray.sync_language(self.language_mode)
+            self.tray.sync_hotkey_mode(self.hotkey_mode)
+            self.tray.sync_profile(self.profile_key)
+            self.tray.sync_auto_edit(self.auto_edit_enabled)
+
+            if not self._recorder.is_recording:
+                self._recorder = MicRecorder(
+                    MicRecorderConfig(
+                        sample_rate=16000,
+                        device_name=new_cfg.mic_name,
+                        device_hostapi=new_cfg.mic_hostapi,
+                    ),
+                    on_level=self._on_audio_level,
+                )
+            self._injector = TextInjector(
+                InjectorConfig(clipboard_restore_delay_ms=new_cfg.clipboard_restore_delay_ms)
+            )
+            self._persist_config()
+
+            models_changed = (
+                new_cfg.profile != old_cfg.profile
+                or new_cfg.stt_model != old_cfg.stt_model
+                or new_cfg.llm_provider != old_cfg.llm_provider
+                or new_cfg.llm_model != old_cfg.llm_model
+                or new_cfg.ollama_base_url != old_cfg.ollama_base_url
+                or new_cfg.openrouter_api_key != old_cfg.openrouter_api_key
+                or new_cfg.openrouter_model != old_cfg.openrouter_model
+                or new_cfg.openrouter_base_url != old_cfg.openrouter_base_url
+                or new_cfg.stt_idle_unload_seconds != old_cfg.stt_idle_unload_seconds
+                or new_cfg.llm_keep_alive != old_cfg.llm_keep_alive
+            )
+            if models_changed:
+                whisper_cfg, ollama_cfg = build_configs_for_profile(
+                    self.profile_key,
+                    language_mode=self.language_mode,
+                    stt_model=new_cfg.stt_model,
+                    llm_model=new_cfg.llm_model,
+                    ollama_base_url=new_cfg.ollama_base_url,
+                    stt_idle_unload_seconds=new_cfg.stt_idle_unload_seconds,
+                    llm_keep_alive=new_cfg.llm_keep_alive,
+                )
+
+                def _swap() -> None:
+                    with self._state_lock:
+                        old_stt = self._stt
+                        old_client = self._ollama_client
+                        self._stt = WhisperService(whisper_cfg)
+                        self._ollama_client = build_llm_client(new_cfg, ollama_cfg)
+                        self._editor = AutoEditor(self._ollama_client)
+                    old_stt.unload()
+                    if self.profile_key == "zero_vram" or new_cfg.llm_provider == "openrouter":
+                        old_client.unload_model()
+                    old_client.close()
+                    self._update_idle_status()
+
+                threading.Thread(target=_swap, daemon=True, name="localflow-settings-swap").start()
+            else:
+                self._update_idle_status()
 
         def _on_audio_level(self, rms: float) -> None:
             self.bridge.audio_level.emit(rms)
@@ -546,7 +755,7 @@ def run_app(args: argparse.Namespace) -> int:
                     old_stt = self._stt
                     old_client = self._ollama_client
                     self._stt = WhisperService(whisper_cfg)
-                    self._ollama_client = OllamaClient(ollama_cfg)
+                    self._ollama_client = build_llm_client(self.app_config, ollama_cfg)
                     self._editor = AutoEditor(self._ollama_client)
                 old_stt.unload()
                 if key == "zero_vram":
@@ -561,7 +770,7 @@ def run_app(args: argparse.Namespace) -> int:
             window_info = capture_active_window()
             tone_match = self._tone_repo.match_tone(window_info)
             with self._state_lock:
-                if self._shutting_down or self._recording or self._busy:
+                if self._shutting_down or self._recording or self._busy or self._hotkey_detecting:
                     return
                 if self._meeting_busy:
                     meeting_paused = True
@@ -572,11 +781,7 @@ def run_app(args: argparse.Namespace) -> int:
                     self._captured_tone = tone_match
             if meeting_paused:
                 self._hotkey_sm.force_idle()
-                self.bridge.hud_state.emit("skipped", "Paused (meeting)")
-                self.bridge.toast.emit(
-                    "LocalFlow — Dictation Paused",
-                    "Global dictation is paused while Meeting Notetaker is recording or processing.",
-                )
+                self._notifier.notify_meeting_paused()
                 return
             logger.info(
                 "Context captured at start: exe=%s | title=%r | tone=%s (rule=%s, by=%s)",
@@ -597,8 +802,7 @@ def run_app(args: argparse.Namespace) -> int:
                         self._recording = False
                     self._hotkey_sm.force_idle()
                     logger.error("Mic start failed: %s", exc)
-                    self.bridge.hud_state.emit("error", "Mic error")
-                    self.bridge.toast.emit("LocalFlow Mic Error", str(exc))
+                    self._notifier.notify_mic_error(str(exc))
                     self._update_idle_status()
 
             threading.Thread(target=_start_mic, daemon=True, name="localflow-mic-start").start()
@@ -641,27 +845,51 @@ def run_app(args: argparse.Namespace) -> int:
                     snippets_repo=self._snippets_repo,
                     on_stage=_emit_stage,
                 )
+                if outcome.stt_warning:
+                    self._notifier.notify_cuda_fallback(outcome.stt_warning)
                 if outcome.skipped:
                     self.bridge.hud_state.emit("skipped", "No speech")
                     self._update_idle_status()
                     return
 
                 if outcome.used_fallback:
-                    self.bridge.hud_state.emit("fallback", "Pasted (raw)")
-                    self.bridge.toast.emit(
-                        "LocalFlow — Fallback",
-                        f"Pasted raw text ({outcome.fallback_reason or 'LLM unavailable'}).",
-                    )
+                    reason = outcome.fallback_reason or "LLM unavailable"
+                    if "openrouter" in reason.lower():
+                        self._notifier.notify(
+                            "openrouter_fallback",
+                            "LocalFlow — OpenRouter Fallback",
+                            f"Pasted raw text ({reason}).",
+                            severity="warning",
+                            hud_state="fallback",
+                            hud_label="Pasted (raw)",
+                        )
+                    elif "ollama" in reason.lower() or "unreachable" in reason.lower() or "offline" in reason.lower():
+                        self._notifier.notify_ollama_offline(reason)
+                    else:
+                        self._notifier.notify(
+                            "fallback",
+                            "LocalFlow — Fallback",
+                            f"Pasted raw text ({reason}).",
+                            severity="warning",
+                            hud_state="fallback",
+                            hud_label="Pasted (raw)",
+                        )
                 elif outcome.snippet_mode == "exact":
                     logger.info("Voice snippet pasted (exact): %s", ", ".join(outcome.snippet_triggers))
                     self.bridge.hud_state.emit("done", "Snippet pasted")
                 else:
+                    if outcome.auto_edit_used:
+                        logger.info(
+                            "Auto-edit completed in %.2fs via %s (%s)",
+                            outcome.edit_latency_s,
+                            self.app_config.llm_provider,
+                            outcome.edit_model or "unknown",
+                        )
                     self.bridge.hud_state.emit("done", "Pasted" if outcome.auto_edit_used else "Pasted (raw)")
                 self._update_idle_status()
             except Exception as exc:
                 logger.exception("Dictation pipeline failed: %s", exc)
-                self.bridge.hud_state.emit("error", "Error")
-                self.bridge.toast.emit("LocalFlow Error", str(exc))
+                self._notifier.notify("pipeline_error", "LocalFlow Error", str(exc), severity="error", hud_state="error", hud_label="Error")
                 self._update_idle_status()
             finally:
                 with self._state_lock:
@@ -676,7 +904,13 @@ def run_app(args: argparse.Namespace) -> int:
                 stt = self._stt
                 client = self._ollama_client
 
+            self._telemetry_timer.stop()
             self._listener.stop()
+            if self._settings_win is not None:
+                try:
+                    self._settings_win.close()
+                except Exception:
+                    pass
             if self._notetaker is not None:
                 try:
                     self._notetaker.force_stop_for_shutdown()
@@ -766,6 +1000,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure HKCU Startup launches (which start in System32) resolve repo data/ cleanly.
+    if sys.platform == "win32" and Path.cwd().name.lower() == "system32":
+        repo_root = Path(__file__).resolve().parents[2]
+        if repo_root.is_dir():
+            os.chdir(repo_root)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
     return run_app(args)

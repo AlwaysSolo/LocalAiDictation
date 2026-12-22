@@ -18,6 +18,7 @@ DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "localflow.db"
 _VALID_PROFILES = frozenset({"eco", "fast_gpu", "zero_vram"})
 _VALID_LANGUAGES = frozenset({"auto_en_fa", "en", "fa"})
 _VALID_HOTKEY_MODES = frozenset({"push_to_talk", "toggle"})
+_VALID_LLM_PROVIDERS = frozenset({"ollama", "openrouter"})
 
 
 @dataclass
@@ -30,10 +31,15 @@ class AppConfig:
     hotkey_mode: str = "push_to_talk"
     auto_edit_enabled: bool = True
     stt_model: str = DEFAULT_MODEL_NAME
+    llm_provider: str = "ollama"
     llm_model: str = "qwen3:1.7b"
     ollama_base_url: str = "http://localhost:11434"
+    openrouter_api_key: str = ""
+    openrouter_model: str = "openrouter/free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     mic_name: str | None = None
     mic_hostapi: str | None = None
+    loopback_device_name: str | None = None
     clipboard_restore_delay_ms: int = 200
     stt_idle_unload_seconds: float = DEFAULT_IDLE_UNLOAD_SECONDS
     llm_keep_alive: str = "2m"
@@ -47,6 +53,13 @@ def _sanitize_config(config: AppConfig) -> AppConfig:
         config.language_mode = defaults.language_mode
     if config.hotkey_mode not in _VALID_HOTKEY_MODES:
         config.hotkey_mode = defaults.hotkey_mode
+    if config.llm_provider not in _VALID_LLM_PROVIDERS:
+        config.llm_provider = defaults.llm_provider
+    if not config.openrouter_model or not str(config.openrouter_model).strip():
+        config.openrouter_model = defaults.openrouter_model
+    if not config.openrouter_base_url or not str(config.openrouter_base_url).strip():
+        config.openrouter_base_url = defaults.openrouter_base_url
+    config.openrouter_api_key = str(config.openrouter_api_key or "").strip()
     if not config.hotkey or not str(config.hotkey).strip():
         config.hotkey = defaults.hotkey
     config.auto_edit_enabled = bool(config.auto_edit_enabled)

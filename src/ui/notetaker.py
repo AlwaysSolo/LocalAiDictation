@@ -87,6 +87,7 @@ class MeetingNotetakerWindow(QWidget):
         get_language_mode: Callable[[], LanguageMode],
         get_whisper_prompt: Callable[[], str | None],
         get_mic_config: Callable[[], tuple[str | None, str | None]],
+        get_default_loopback: Callable[[], str | None] | None = None,
         meetings_dir: Path | str = DEFAULT_MEETINGS_DIR,
     ) -> None:
         super().__init__(None)
@@ -96,6 +97,7 @@ class MeetingNotetakerWindow(QWidget):
         self._get_language_mode = get_language_mode
         self._get_whisper_prompt = get_whisper_prompt
         self._get_mic_config = get_mic_config
+        self._get_default_loopback = get_default_loopback
         self._meetings_dir = Path(meetings_dir)
 
         self._bridge = _NotetakerBridge()
@@ -386,7 +388,9 @@ class MeetingNotetakerWindow(QWidget):
         self.refresh_dev_btn.setEnabled(not is_rec and not is_proc)
 
     def refresh_devices(self) -> None:
-        prev_name = self.loopback_combo.currentData()
+        prev_name = self.loopback_combo.currentData() or (
+            self._get_default_loopback() if self._get_default_loopback is not None else None
+        )
         self.loopback_combo.clear()
         try:
             devices = list_loopback_devices()

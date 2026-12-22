@@ -13,7 +13,7 @@ from src.ui.app import (
     build_parser,
     run_dictation_pipeline,
 )
-from src.win32.hotkeys import HotkeyStateMachine, normalize_key_name, parse_hotkey
+from src.win32.hotkeys import GlobalHotkeyListener, HotkeyStateMachine, normalize_key_name, parse_hotkey
 
 
 @dataclass
@@ -278,3 +278,41 @@ def test_tray_and_hud_auto_edit_toggle_controls() -> None:
     assert hud._auto_edit_enabled is False
     hud.close()
     tray.hide()
+
+
+def test_pynput_windows_left_cmd_and_left_shift_matching_and_interceptor() -> None:
+    events: list[str] = []
+    sm = HotkeyStateMachine(
+        hotkey="ctrl+left_cmd",
+        mode="push_to_talk",
+        on_start=lambda: events.append("start"),
+        on_stop=lambda: events.append("stop"),
+    )
+    # On Windows, pynput emits Key.cmd (VK_LWIN=91) with no cmd_l enum member.
+    assert sm.handle_press(_FakeKey(name="ctrl_l")) is None
+    assert sm.handle_press(_FakeKey(name="cmd")) == "start"
+    assert sm.handle_release(_FakeKey(name="cmd")) == "stop"
+    assert sm.handle_release(_FakeKey(name="ctrl_l")) is None
+    assert events == ["start", "stop"]
+
+    # Right Win (cmd_r -> right_cmd) must NOT trigger left_cmd.
+    assert sm.handle_press(_FakeKey(name="ctrl_l")) is None
+    assert sm.handle_press(_FakeKey(name="cmd_r")) is None
+    assert sm.handle_release(_FakeKey(name="cmd_r")) is None
+    assert sm.handle_release(_FakeKey(name="ctrl_l")) is None
+
+    # On Windows, pynput emits Key.shift (VK_LSHIFT=160) with no shift_l enum member.
+    sm.set_hotkey("left_shift+f8")
+    assert sm.handle_press(_FakeKey(name="shift")) is None
+    assert sm.handle_press(_FakeKey(name="f8")) == "start"
+    assert sm.handle_release(_FakeKey(name="f8")) == "stop"
+    assert sm.handle_release(_FakeKey(name="shift")) is None
+
+    # Interceptor diverts raw normalized tokens away from the state machine.
+    intercepted: list[tuple[str, bool]] = []
+    listener = GlobalHotkeyListener(sm)
+    listener.set_key_interceptor(lambda name, is_press: intercepted.append((name, is_press)))
+    listener._dispatch_press(_FakeKey(name="ctrl_r"))
+    listener._dispatch_release(_FakeKey(name="ctrl_r"))
+    assert intercepted == [("right_ctrl", True), ("right_ctrl", False)]
+    assert sm.is_active is False

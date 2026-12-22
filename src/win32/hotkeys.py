@@ -49,7 +49,11 @@ _GENERIC_GROUPS: dict[str, frozenset[str]] = {
     "ctrl": frozenset({"left_ctrl", "right_ctrl", "ctrl"}),
     "alt": frozenset({"left_alt", "right_alt", "alt"}),
     "shift": frozenset({"left_shift", "right_shift", "shift"}),
+    # On Windows, pynput emits Key.shift (VK_LSHIFT=160) and Key.cmd (VK_LWIN=91)
+    # without separate *_l members, so left_shift / left_cmd must accept them.
+    "left_shift": frozenset({"left_shift", "shift"}),
     "cmd": frozenset({"left_cmd", "right_cmd", "cmd"}),
+    "left_cmd": frozenset({"left_cmd", "cmd"}),
 }
 
 
@@ -246,6 +250,35 @@ class GlobalHotkeyListener:
     def __init__(self, state_machine: HotkeyStateMachine) -> None:
         self.state_machine = state_machine
         self._listener: Any | None = None
+        self._lock = threading.Lock()
+        self._interceptor: Callable[[str, bool], None] | None = None
+
+    def set_key_interceptor(self, callback: Callable[[str, bool], None] | None) -> None:
+        """Temporarily route raw normalized key events to ``callback(key_name, is_press)``.
+
+        Used by Settings → Detect Hotkey so captured key tokens match the runtime
+        Windows ``pynput`` hook exactly (even for Win/Ctrl/Right-Alt keys).
+        """
+        with self._lock:
+            self._interceptor = callback
+        if callback is not None:
+            self.state_machine.force_idle()
+
+    def _dispatch_press(self, key: Any) -> None:
+        with self._lock:
+            interceptor = self._interceptor
+        if interceptor is not None:
+            interceptor(normalize_key_name(key), True)
+            return
+        self.state_machine.handle_press(key)
+
+    def _dispatch_release(self, key: Any) -> None:
+        with self._lock:
+            interceptor = self._interceptor
+        if interceptor is not None:
+            interceptor(normalize_key_name(key), False)
+            return
+        self.state_machine.handle_release(key)
 
     def start(self) -> None:
         if self._listener is not None:
@@ -253,8 +286,8 @@ class GlobalHotkeyListener:
         from pynput import keyboard
 
         self._listener = keyboard.Listener(
-            on_press=self.state_machine.handle_press,
-            on_release=self.state_machine.handle_release,
+            on_press=self._dispatch_press,
+            on_release=self._dispatch_release,
         )
         self._listener.start()
         logger.info(
@@ -266,6 +299,8 @@ class GlobalHotkeyListener:
     def stop(self) -> None:
         listener = self._listener
         self._listener = None
+        with self._lock:
+            self._interceptor = None
         if listener is not None:
             try:
                 listener.stop()

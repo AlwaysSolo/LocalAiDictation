@@ -56,6 +56,7 @@ class LocalFlowTray(QSystemTrayIcon):
 
     toggle_recording_requested = Signal()
     open_notetaker_requested = Signal()
+    open_settings_requested = Signal()
     auto_edit_toggled = Signal(bool)
     language_selected = Signal(str)
     hotkey_mode_selected = Signal(str)
@@ -84,6 +85,10 @@ class LocalFlowTray(QSystemTrayIcon):
         self._status_action.setEnabled(False)
         self._menu.addAction(self._status_action)
 
+        self._telemetry_action = QAction("Models: STT idle (0 MB VRAM)", self._menu)
+        self._telemetry_action.setEnabled(False)
+        self._menu.addAction(self._telemetry_action)
+
         self._toggle_action = QAction("Start / Stop Recording", self._menu)
         self._toggle_action.triggered.connect(self.toggle_recording_requested.emit)
         self._menu.addAction(self._toggle_action)
@@ -91,6 +96,10 @@ class LocalFlowTray(QSystemTrayIcon):
         self._notetaker_action = QAction("Open Meeting Notetaker", self._menu)
         self._notetaker_action.triggered.connect(self.open_notetaker_requested.emit)
         self._menu.addAction(self._notetaker_action)
+
+        self._settings_action = QAction("Settings…", self._menu)
+        self._settings_action.triggered.connect(self.open_settings_requested.emit)
+        self._menu.addAction(self._settings_action)
         self._menu.addSeparator()
 
         # Prominent Auto-Edit (LLM cleanup) toggle: checked = AI cleanup, unchecked = Raw/Fast mode.
@@ -119,18 +128,18 @@ class LocalFlowTray(QSystemTrayIcon):
 
         # Hotkey mode submenu.
         self._hotkey_actions: dict[str, QAction] = {}
-        hk_menu = self._menu.addMenu(f"Hotkey Mode ({hotkey_label})")
-        hk_group = QActionGroup(hk_menu)
+        self._hk_menu = self._menu.addMenu(f"Hotkey Mode ({hotkey_label})")
+        hk_group = QActionGroup(self._hk_menu)
         hk_group.setExclusive(True)
         for key, label in (
             ("push_to_talk", "Push-to-Talk (hold)"),
             ("toggle", "Toggle (press start/stop)"),
         ):
-            action = QAction(label, hk_menu, checkable=True)
+            action = QAction(label, self._hk_menu, checkable=True)
             action.setChecked(key == hotkey_mode)
             action.triggered.connect(lambda checked, k=key: checked and self.hotkey_mode_selected.emit(k))
             hk_group.addAction(action)
-            hk_menu.addAction(action)
+            self._hk_menu.addAction(action)
             self._hotkey_actions[key] = action
 
         # Resource profile submenu.
@@ -157,6 +166,12 @@ class LocalFlowTray(QSystemTrayIcon):
         self.setIcon(create_tray_icon(state))
         self._status_action.setText(f"Status: {summary}")
         self.setToolTip(f"LocalFlow — {summary}")
+
+    def update_telemetry(self, telemetry: str) -> None:
+        self._telemetry_action.setText(f"Models: {telemetry}")
+
+    def sync_hotkey_label(self, hotkey_label: str) -> None:
+        self._hk_menu.setTitle(f"Hotkey Mode ({hotkey_label})")
 
     def sync_language(self, mode: str) -> None:
         action = self._lang_actions.get(mode)
