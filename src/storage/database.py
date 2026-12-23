@@ -1,4 +1,4 @@
-"""Thread-safe local SQLite database manager (schema v3)."""
+"""Thread-safe local SQLite database manager (schema v4)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.storage.config import DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1_SQL = """
 CREATE TABLE IF NOT EXISTS settings_meta (
@@ -93,6 +93,28 @@ CREATE TRIGGER IF NOT EXISTS meetings_au AFTER UPDATE ON meetings BEGIN
 END;
 """
 
+_SCHEMA_V4_SQL = """
+CREATE TABLE IF NOT EXISTS dictation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    transcript TEXT NOT NULL,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    language TEXT NOT NULL DEFAULT 'en',
+    mode TEXT NOT NULL DEFAULT 'raw',
+    tone TEXT NOT NULL DEFAULT 'default',
+    app_exe TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS dictation_stats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    duration_s REAL NOT NULL DEFAULT 0.0
+);
+"""
+
 # (name, exe_pattern, title_pattern, tone, priority)
 DEFAULT_TONE_RULES: tuple[tuple[str, str, str, str, int], ...] = (
     # Technical (highest specificity so coding apps beat browser title heuristics).
@@ -165,7 +187,7 @@ class Database:
             return False
 
     def initialize(self) -> None:
-        """Apply incremental SQLite migrations (v1 -> v2 -> v3) non-destructively."""
+        """Apply incremental SQLite migrations (v1 -> v2 -> v3 -> v4) non-destructively."""
         with self._lock:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -201,6 +223,13 @@ class Database:
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meetings_fts'"
                 ).fetchone()
                 self._has_meetings_fts = row is not None
+
+            if current_version < 4:
+                self._conn.executescript(_SCHEMA_V4_SQL)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings_meta (key, value) VALUES ('schema_version', '4')"
+                )
+                current_version = 4
 
             seeded_row = self._conn.execute(
                 "SELECT value FROM settings_meta WHERE key = 'tone_rules_seeded'"

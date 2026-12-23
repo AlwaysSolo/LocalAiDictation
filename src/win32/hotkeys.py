@@ -130,6 +130,7 @@ class HotkeyStateMachine:
         *,
         on_start: Callable[[], None] | None = None,
         on_stop: Callable[[], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._required = parse_hotkey(hotkey)
@@ -137,6 +138,7 @@ class HotkeyStateMachine:
         self._mode: HotkeyMode = mode
         self._on_start = on_start
         self._on_stop = on_stop
+        self._on_cancel = on_cancel
         self._pressed: set[str] = set()
         self._combo_held = False
         self._is_active = False
@@ -187,37 +189,49 @@ class HotkeyStateMachine:
             self._is_active = False
 
     def handle_press(self, key: Any) -> str | None:
-        """Process a key press event; returns ``'start'``, ``'stop'``, or ``None``."""
+        """Process a key press event; returns ``'start'``, ``'stop'``, ``'cancel'``, or ``None``."""
         key_name = normalize_key_name(key)
         action: str | None = None
         callback: Callable[[], None] | None = None
 
         with self._lock:
-            if not _token_matches_key(self._required, key_name):
+            # Escape cancels only while a dictation is active and only if Escape isn't the hotkey.
+            if (
+                key_name == "escape"
+                and self._is_active
+                and not _token_matches_key(self._required, "escape")
+                and self._on_cancel is not None
+            ):
+                self._pressed.add(key_name)
+                self._is_active = False
+                self._combo_held = False
+                action = "cancel"
+                callback = self._on_cancel
+            elif not _token_matches_key(self._required, key_name):
                 self._pressed.add(key_name)
                 return None
-
-            self._pressed.add(key_name)
-            combo_now = _combo_satisfied(self._required, self._pressed)
-            if not combo_now or self._combo_held:
-                # Deduplicate Windows key-repeat on_press events while held.
-                return None
-
-            self._combo_held = True
-            if self._mode == "push_to_talk":
-                if not self._is_active:
-                    self._is_active = True
-                    action = "start"
-                    callback = self._on_start
             else:
-                if self._is_active:
-                    self._is_active = False
-                    action = "stop"
-                    callback = self._on_stop
+                self._pressed.add(key_name)
+                combo_now = _combo_satisfied(self._required, self._pressed)
+                if not combo_now or self._combo_held:
+                    # Deduplicate Windows key-repeat on_press events while held.
+                    return None
+
+                self._combo_held = True
+                if self._mode == "push_to_talk":
+                    if not self._is_active:
+                        self._is_active = True
+                        action = "start"
+                        callback = self._on_start
                 else:
-                    self._is_active = True
-                    action = "start"
-                    callback = self._on_start
+                    if self._is_active:
+                        self._is_active = False
+                        action = "stop"
+                        callback = self._on_stop
+                    else:
+                        self._is_active = True
+                        action = "start"
+                        callback = self._on_start
 
         if callback is not None:
             callback()

@@ -110,7 +110,7 @@ def test_resource_profiles_match_locked_phase1_phase2_defaults() -> None:
 
     eco_stt, eco_llm = build_configs_for_profile("eco", language_mode="auto_en_fa")
     assert eco_stt.device == "cuda"
-    assert eco_stt.compute_type == "int8"
+    assert eco_stt.compute_type == "int8_float16"
     assert eco_stt.idle_unload_seconds == 300.0
     assert eco_llm.model == "qwen3:1.7b"
     assert eco_llm.num_gpu == 0
@@ -119,6 +119,7 @@ def test_resource_profiles_match_locked_phase1_phase2_defaults() -> None:
 
     fast_stt, fast_llm = build_configs_for_profile("fast_gpu")
     assert fast_stt.device == "cuda"
+    assert fast_stt.compute_type == "int8_float16"
     assert fast_llm.num_gpu is None
 
     zero_stt, zero_llm = build_configs_for_profile("zero_vram")

@@ -32,7 +32,8 @@ class MicRecorderConfig:
     device_name: str | None = None
     device_hostapi: str | None = None
     device_index: int | None = None
-    block_duration_s: float = 0.05
+    block_duration_s: float = 0.02
+    tail_drain_ms: int = 40
 
 
 class MicRecorder:
@@ -169,6 +170,21 @@ class MicRecorder:
 
     def stop(self) -> np.ndarray:
         """Stop capture and return contiguous 1D float32 audio at target sample_rate."""
+        with self._lock:
+            stream = self._stream
+            device = self._selected_device
+            active_rate = self._active_sample_rate
+
+        if stream is not None:
+            # Give in-flight audio frames a brief moment to reach the callback before stop.
+            drain_ms = self.config.tail_drain_ms
+            if self._sd is not None and device is not None and device.hostapi == "mock":
+                drain_ms = 0
+            elif device is not None and device.hostapi == "MME" and drain_ms > 0:
+                drain_ms = max(drain_ms, 80)
+            if drain_ms > 0:
+                time.sleep(drain_ms / 1000.0)
+
         with self._lock:
             stream = self._stream
             self._stream = None

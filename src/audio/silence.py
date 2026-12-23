@@ -13,10 +13,10 @@ class SilenceConfig:
 
     sample_rate: int = 16000
     min_duration_s: float = 0.30
-    silence_rms_threshold: float = 0.006
-    frame_rms_threshold: float = 0.008
+    silence_rms_threshold: float = 0.0015
+    frame_rms_threshold: float = 0.002
     frame_ms: int = 30
-    pad_ms: int = 150
+    pad_ms: int = 450
     min_voiced_frames: int = 2
 
 
@@ -57,12 +57,20 @@ def compute_rms(audio: np.ndarray) -> float:
 
 
 def resample_linear(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Resample 1D float32 audio with linear interpolation (no extra dependencies)."""
+    """Resample 1D float32 audio (fast anti-aliased decimation for integer ratios)."""
     samples = normalize_audio(audio)
     if samples.size == 0 or src_rate == dst_rate:
         return samples
     if src_rate <= 0 or dst_rate <= 0:
         raise ValueError(f"Invalid sample rates: src={src_rate}, dst={dst_rate}")
+
+    # Fast exact integer downsampling (e.g. 48 kHz WASAPI -> 16 kHz Whisper = 3:1).
+    if src_rate > dst_rate and src_rate % dst_rate == 0:
+        factor = src_rate // dst_rate
+        usable = (samples.size // factor) * factor
+        if usable > 0:
+            decimated = samples[:usable].reshape(-1, factor).mean(axis=1)
+            return np.ascontiguousarray(decimated, dtype=np.float32)
 
     duration = samples.size / float(src_rate)
     target_len = max(1, int(round(duration * dst_rate)))
@@ -73,7 +81,7 @@ def resample_linear(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarr
 
 
 def _frame_voiced_indices(samples: np.ndarray, config: SilenceConfig) -> tuple[np.ndarray, int]:
-    """Return indices of frames exceeding ``frame_rms_threshold`` and frame length."""
+    """Return indices of voiced frames using a soft-tail-safe adaptive floor."""
     frame_len = max(1, int(round(config.sample_rate * config.frame_ms / 1000.0)))
     if samples.size == 0:
         return np.empty(0, dtype=np.int64), frame_len
@@ -87,7 +95,12 @@ def _frame_voiced_indices(samples: np.ndarray, config: SilenceConfig) -> tuple[n
 
     frames = padded.reshape(num_frames, frame_len)
     rms_per_frame = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
-    voiced = np.flatnonzero(rms_per_frame >= config.frame_rms_threshold)
+    threshold = config.frame_rms_threshold
+    if rms_per_frame.size >= 10:
+        # Adapt gently to ambient hum while capping so soft trailing words stay intact.
+        noise_floor = float(np.percentile(rms_per_frame, 10))
+        threshold = max(threshold, min(0.006, noise_floor * 3.0))
+    voiced = np.flatnonzero(rms_per_frame >= threshold)
     return voiced, frame_len
 
 

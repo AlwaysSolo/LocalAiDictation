@@ -45,6 +45,7 @@ from src.llm.openrouter_client import (
     OpenRouterConfig,
 )
 from src.storage.config import AppConfig
+from src.storage.history import HistoryRepository
 from src.storage.snippets import SnippetRepository
 from src.storage.tone_rules import ToneRulesRepository
 from src.storage.vocabulary import VocabularyRepository
@@ -233,6 +234,7 @@ class SettingsWindow(QWidget):
         tone_repo: ToneRulesRepository,
         vocab_repo: VocabularyRepository,
         snippets_repo: SnippetRepository,
+        history_repo: HistoryRepository | None = None,
         get_telemetry: Callable[[], str] | None = None,
         mic_lister: Callable[[], list[AudioDeviceInfo]] = list_input_devices,
         loopback_lister: Callable[[], list[LoopbackDeviceInfo]] = list_loopback_devices,
@@ -248,6 +250,7 @@ class SettingsWindow(QWidget):
         self._tone_repo = tone_repo
         self._vocab_repo = vocab_repo
         self._snippets_repo = snippets_repo
+        self._history_repo = history_repo
         self._get_telemetry = get_telemetry
         self._mic_lister = mic_lister
         self._loopback_lister = loopback_lister
@@ -286,6 +289,7 @@ class SettingsWindow(QWidget):
         self.refresh_tone_rules()
         self.refresh_vocabulary()
         self.refresh_snippets()
+        self.refresh_history()
         self.refresh_telemetry()
 
     @staticmethod
@@ -415,6 +419,7 @@ class SettingsWindow(QWidget):
         self.tabs.addTab(self._build_tones_tab(), "Tone Rules")
         self.tabs.addTab(self._build_vocab_tab(), "Custom Dictionary")
         self.tabs.addTab(self._build_snippets_tab(), "Voice Snippets")
+        self.tabs.addTab(self._build_history_tab(), "History")
         root.addWidget(self.tabs, stretch=1)
 
         footer = QHBoxLayout()
@@ -1326,6 +1331,164 @@ class SettingsWindow(QWidget):
         self._clear_snippet_form()
         self.refresh_snippets()
         self.footer_status.setText("Voice snippet deleted.")
+
+    def _build_history_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        # Stats summary row (derived from dictation_stats so clearing history keeps lifetime totals).
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(10)
+        self.hist_words_label = QLabel("0 words")
+        self.hist_count_label = QLabel("0 dictations")
+        self.hist_saved_label = QLabel("0m saved")
+        for lbl in (self.hist_words_label, self.hist_count_label, self.hist_saved_label):
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet(
+                "background-color: #191c26; border: 1px solid #2b3042; border-radius: 6px;"
+                "padding: 8px 12px; font-weight: 700; color: #e0e7ff;"
+            )
+            stats_row.addWidget(lbl, stretch=1)
+        layout.addLayout(stats_row)
+
+        bar = QHBoxLayout()
+        self.hist_search_input = QLineEdit()
+        self.hist_search_input.setPlaceholderText("Search transcript, app, language, or mode…")
+        self.hist_search_input.textChanged.connect(lambda _t: self.refresh_history())
+        bar.addWidget(self.hist_search_input, stretch=1)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.refresh_history)
+        bar.addWidget(refresh_btn)
+
+        copy_btn = QPushButton("Copy")
+        copy_btn.clicked.connect(self._copy_selected_history)
+        bar.addWidget(copy_btn)
+
+        del_btn = QPushButton("Delete")
+        del_btn.setObjectName("dangerBtn")
+        del_btn.clicked.connect(self._delete_selected_history)
+        bar.addWidget(del_btn)
+
+        clear_btn = QPushButton("Clear All")
+        clear_btn.setObjectName("dangerBtn")
+        clear_btn.clicked.connect(self._clear_history)
+        bar.addWidget(clear_btn)
+        layout.addLayout(bar)
+
+        self.history_table = QTableWidget(0, 6)
+        self.history_table.setHorizontalHeaderLabels(["Time", "Lang", "Mode", "Words", "App", "Transcript"])
+        self.history_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        hdr = self.history_table.horizontalHeader()
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col in range(5):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.history_table.itemSelectionChanged.connect(self._on_history_selection_changed)
+        layout.addWidget(self.history_table, stretch=1)
+
+        self.hist_preview = QPlainTextEdit()
+        self.hist_preview.setReadOnly(True)
+        self.hist_preview.setMaximumHeight(92)
+        self.hist_preview.setPlaceholderText("Select a row to inspect full transcript (RTL supported for Farsi).")
+        layout.addWidget(self.hist_preview)
+
+        note = QLabel("Privacy-first: text transcripts only — dictation audio is never saved to disk.")
+        note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        layout.addWidget(note)
+        return tab
+
+    @staticmethod
+    def _contains_rtl(text: str) -> bool:
+        return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" or "\ufb50" <= ch <= "\ufdff" for ch in text)
+
+    def refresh_history(self) -> None:
+        if self._history_repo is None:
+            self.hist_words_label.setText("0 words")
+            self.hist_count_label.setText("0 dictations")
+            self.hist_saved_label.setText("0m saved")
+            self.history_table.setRowCount(0)
+            return
+        stats = self._history_repo.get_stats()
+        self.hist_words_label.setText(f"{stats.total_words:,} words")
+        self.hist_count_label.setText(f"{stats.total_dictations:,} dictations")
+        saved_mins = stats.estimated_time_saved_s / 60.0
+        if saved_mins >= 60:
+            self.hist_saved_label.setText(f"{saved_mins / 60.0:.1f}h saved (est.)")
+        else:
+            self.hist_saved_label.setText(f"{saved_mins:.1f}m saved (est.)")
+
+        query = self.hist_search_input.text()
+        entries = self._history_repo.list_entries(query=query, limit=200)
+        self.history_table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            ts_short = entry.created_at.replace("T", " ")[:19]
+            preview = " ".join(entry.transcript.splitlines())
+            if len(preview) > 100:
+                preview = preview[:99] + "…"
+            item0 = QTableWidgetItem(ts_short)
+            item0.setData(Qt.ItemDataRole.UserRole, entry.id)
+            item0.setData(Qt.ItemDataRole.UserRole + 1, entry.transcript)
+            self.history_table.setItem(row, 0, item0)
+            self.history_table.setItem(row, 1, QTableWidgetItem(entry.language.upper()))
+            self.history_table.setItem(row, 2, QTableWidgetItem(entry.mode.upper()))
+            self.history_table.setItem(row, 3, QTableWidgetItem(str(entry.word_count)))
+            self.history_table.setItem(row, 4, QTableWidgetItem(entry.app_exe or "—"))
+            self.history_table.setItem(row, 5, QTableWidgetItem(preview))
+
+    def _on_history_selection_changed(self) -> None:
+        row = self.history_table.currentRow()
+        if row < 0:
+            self.hist_preview.clear()
+            return
+        item0 = self.history_table.item(row, 0)
+        if item0 is None:
+            return
+        text = str(item0.data(Qt.ItemDataRole.UserRole + 1) or "")
+        self.hist_preview.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft if self._contains_rtl(text) else Qt.LayoutDirection.LeftToRight
+        )
+        self.hist_preview.setPlainText(text)
+
+    def _copy_selected_history(self) -> None:
+        row = self.history_table.currentRow()
+        if row < 0:
+            return
+        item0 = self.history_table.item(row, 0)
+        if item0 is None:
+            return
+        text = str(item0.data(Qt.ItemDataRole.UserRole + 1) or "")
+        from PySide6.QtWidgets import QApplication
+
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+            self.footer_status.setText("Transcript copied to clipboard.")
+
+    def _delete_selected_history(self) -> None:
+        if self._history_repo is None:
+            return
+        row = self.history_table.currentRow()
+        if row < 0:
+            return
+        item0 = self.history_table.item(row, 0)
+        if item0 is None:
+            return
+        self._history_repo.delete(int(item0.data(Qt.ItemDataRole.UserRole)))
+        self.hist_preview.clear()
+        self.refresh_history()
+        self.footer_status.setText("History entry deleted (lifetime stats kept).")
+
+    def _clear_history(self) -> None:
+        if self._history_repo is None:
+            return
+        removed = self._history_repo.clear()
+        self.hist_preview.clear()
+        self.refresh_history()
+        self.footer_status.setText(f"Cleared {removed} history entries (lifetime stats kept).")
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)

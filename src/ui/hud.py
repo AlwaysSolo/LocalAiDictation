@@ -8,7 +8,7 @@ import sys
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 GWL_EXSTYLE = -20
@@ -18,6 +18,7 @@ WS_EX_NOACTIVATE = 0x08000000
 _STATE_COLORS: dict[str, str] = {
     "idle": "#6366f1",
     "recording": "#ef4444",
+    "warming": "#a78bfa",
     "transcribing": "#f59e0b",
     "editing": "#38bdf8",
     "done": "#22c55e",
@@ -29,6 +30,7 @@ _STATE_COLORS: dict[str, str] = {
 _STATE_LABELS: dict[str, str] = {
     "idle": "Ready",
     "recording": "Listening…",
+    "warming": "Loading model…",
     "transcribing": "Transcribing…",
     "editing": "Editing…",
     "done": "Pasted",
@@ -62,6 +64,22 @@ def apply_no_activate_style(hwnd: int, user32: Any | None = None) -> int:
     return updated
 
 
+_METER_FLOOR_DB = -58.0
+_METER_NOISE_GATE = 0.25
+_METER_RISE = 0.55
+_METER_FALL = 0.18
+
+
+def rms_to_display_level(rms: float) -> float:
+    """Map linear RMS amplitude to a gated logarithmic 0..1 level for smooth bars."""
+    if not math.isfinite(rms) or rms <= 0.0:
+        return 0.0
+    db = 20.0 * math.log10(max(rms, 1e-5))
+    normalized = max(0.0, min(1.0, (db - _METER_FLOOR_DB) / (-_METER_FLOOR_DB)))
+    gated = (normalized - _METER_NOISE_GATE) / (1.0 - _METER_NOISE_GATE)
+    return max(0.0, min(1.0, gated))
+
+
 class FloatingHUD(QWidget):
     """Sleek floating pill showing live audio bars, state, language, and profile."""
 
@@ -90,10 +108,10 @@ class FloatingHUD(QWidget):
         self._bars = [0.08] * self._BAR_COUNT
         self._phase = 0.0
 
-        self.setFixedSize(424, 52)
+        self.setFixedSize(476, 54)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(33)  # ~30 fps only while active/visible
+        self._anim_timer.setInterval(16)  # ~60 fps only while active/visible
         self._anim_timer.timeout.connect(self._tick_animation)
 
         self._hide_timer = QTimer(self)
@@ -109,7 +127,14 @@ class FloatingHUD(QWidget):
         self._position_bottom_center()
 
     def _position_bottom_center(self) -> None:
-        screen = QGuiApplication.primaryScreen()
+        # Place on the monitor under the mouse cursor, falling back to primary screen.
+        screen = None
+        try:
+            screen = QGuiApplication.screenAt(QCursor.pos())
+        except Exception:
+            screen = None
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
@@ -130,9 +155,10 @@ class FloatingHUD(QWidget):
         self.update()
 
     def set_audio_level(self, rms: float) -> None:
-        """Accept raw RMS amplitude and smoothly amplify for responsive bars."""
-        scaled = min(1.0, max(0.0, rms * 10.0))
-        self._target_level = max(scaled, self._target_level * 0.65)
+        """Accept raw RMS amplitude and apply dBFS noise-gated fast-rise/slow-fall smoothing."""
+        level = rms_to_display_level(rms)
+        rate = _METER_RISE if level > self._target_level else _METER_FALL
+        self._target_level = max(0.0, min(1.0, self._target_level + (level - self._target_level) * rate))
 
     def set_state(self, state: str, message: str | None = None) -> None:
         """Update HUD state, show without activating, and manage timers."""
@@ -144,7 +170,7 @@ class FloatingHUD(QWidget):
             self._hide_hud()
             return
 
-        if state in ("recording", "transcribing", "editing"):
+        if state in ("recording", "warming", "transcribing", "editing"):
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
             self._position_bottom_center()
@@ -168,7 +194,7 @@ class FloatingHUD(QWidget):
         self.hide()
 
     def _tick_animation(self) -> None:
-        self._phase += 0.25
+        self._phase += 0.14
         if self._state == "recording":
             # Shift bars left-to-right feel with gentle center emphasis.
             center = (self._BAR_COUNT - 1) / 2.0
@@ -177,13 +203,15 @@ class FloatingHUD(QWidget):
                 dist = abs(i - center) / max(1.0, center)
                 envelope = 1.0 - 0.55 * dist
                 ripple = 0.78 + 0.22 * math.sin(self._phase + i * 0.7)
-                desired = max(0.08, min(1.0, level * envelope * ripple + 0.06 * (1.0 - dist)))
+                desired = max(0.10, min(1.0, level * envelope * ripple + 0.06 * (1.0 - dist)))
                 self._bars[i] = self._bars[i] * 0.45 + desired * 0.55
-            self._target_level *= 0.85
+            self._target_level *= 0.88
         else:
+            # Crisp traveling pulse wave so transcribing/editing is unmistakably alive.
             for i in range(self._BAR_COUNT):
-                wave = 0.20 + 0.25 * (0.5 + 0.5 * math.sin(self._phase * 1.4 - i * 0.55))
-                self._bars[i] = wave
+                phase = self._phase * 1.9 - i * 0.52
+                pulse = 0.5 + 0.5 * math.sin(phase)
+                self._bars[i] = 0.18 + 0.72 * (pulse ** 1.6)
         self.update()
 
     def paintEvent(self, event: Any) -> None:  # noqa: N802
@@ -219,18 +247,13 @@ class FloatingHUD(QWidget):
             bx = int(bar_start_x + i * (bar_w + bar_gap))
             by = int(dot_y - bh / 2)
             bar_color = QColor(accent)
-            bar_color.setAlpha(210 if self._state in ("recording", "transcribing", "editing") else 110)
+            bar_color.setAlpha(
+                210 if self._state in ("recording", "warming", "transcribing", "editing") else 110
+            )
             painter.setBrush(bar_color)
             painter.drawRoundedRect(bx, by, bar_w, bh, 1.5, 1.5)
 
-        # State label.
-        text_x = int(bar_start_x + self._BAR_COUNT * (bar_w + bar_gap) + 10)
-        painter.setPen(QColor(244, 245, 248))
-        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
-        painter.setFont(font)
-        painter.drawText(text_x, rect.top(), 108, rect.height(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._message)
-
-        # Right-side badges: Auto-Edit (AI/RAW) + Language + Resource Profile.
+        # Compute right-side badges FIRST so status text never overlaps them.
         badge_font = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
         painter.setFont(badge_font)
         fm = painter.fontMetrics()
@@ -257,5 +280,22 @@ class FloatingHUD(QWidget):
             painter.setPen(fg_col)
             painter.drawText(bx, by, bw, bh, Qt.AlignmentFlag.AlignCenter, badge_text)
             right_cursor = bx - 6
+
+        # State label occupies the exact remaining space between waveform bars and badges.
+        text_x = int(bar_start_x + self._BAR_COUNT * (bar_w + bar_gap) + 10)
+        available_w = max(60, int(right_cursor - text_x - 4))
+        painter.setPen(QColor(244, 245, 248))
+        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        painter.setFont(font)
+        label_fm = painter.fontMetrics()
+        elided = label_fm.elidedText(self._message, Qt.TextElideMode.ElideRight, available_w)
+        painter.drawText(
+            text_x,
+            rect.top(),
+            available_w,
+            rect.height(),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            elided,
+        )
 
         painter.end()

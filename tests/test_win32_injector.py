@@ -193,3 +193,27 @@ def test_apply_no_activate_style_sets_required_ex_flags() -> None:
     assert updated & WS_EX_NOACTIVATE
     assert updated & WS_EX_TOOLWINDOW
     assert updated & 0x00000100
+
+
+def test_injector_async_restore_preserves_original_clipboard_across_rapid_pastes() -> None:
+    import time
+
+    backend = _FakeClipboardBackend(initial={CF_UNICODETEXT: "Original user text"})
+    cb = ClipboardManager(backend, sleep_fn=lambda _: None)
+    injector = TextInjector(
+        InjectorConfig(pre_paste_delay_ms=0, clipboard_restore_delay_ms=80, async_restore=True),
+        clipboard=cb,
+        send_events=lambda events: len(events),
+        get_pressed_modifiers=list,
+        sleep_fn=lambda _: None,
+    )
+
+    t0 = time.perf_counter()
+    assert injector.inject_text("first paste") is True
+    assert (time.perf_counter() - t0) < 0.05  # Does NOT block on 80ms restore delay.
+    # Rapid second paste before 80ms timer fires must preserve 'Original user text'.
+    assert injector.inject_text("second paste") is True
+    assert backend.store[CF_UNICODETEXT] == "second paste"
+
+    time.sleep(0.18)
+    assert backend.store[CF_UNICODETEXT] == "Original user text"

@@ -181,19 +181,59 @@ class ClipboardManager:
             except Exception:
                 pass
 
-    def restore(self, snapshot: ClipboardSnapshot) -> None:
-        """Restore previously snapshotted clipboard contents safely."""
+    def read_text(self) -> str | None:
+        """Read current ``CF_UNICODETEXT`` safely without mutating the clipboard."""
+        backend = self._get_backend()
+        self._open_with_retry(backend)
+        try:
+            data = backend.get_data(CF_UNICODETEXT)
+        except Exception:
+            return None
+        finally:
+            try:
+                backend.close()
+            except Exception:
+                pass
+        if isinstance(data, str):
+            return data
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data).decode("utf-16-le", errors="replace").rstrip("\0")
+        return None
+
+    def restore(
+        self,
+        snapshot: ClipboardSnapshot,
+        *,
+        expected_text: str | None = None,
+    ) -> bool:
+        """Restore previously snapshotted clipboard contents safely.
+
+        When ``expected_text`` is provided, checks that the clipboard still holds
+        that exact temporary string so a manual user copy made during the
+        restore delay is never overwritten. Returns True if restored.
+        """
         if snapshot.had_unsupported_formats and not snapshot.formats:
             # Avoid wiping non-text clipboard items (e.g. images/files) we could not clone.
             logger.debug("Skipping empty overwrite because original clipboard had non-text formats.")
-            return
+            return False
 
         backend = self._get_backend()
         self._open_with_retry(backend)
         try:
+            if expected_text is not None:
+                try:
+                    current = backend.get_data(CF_UNICODETEXT)
+                except Exception:
+                    current = None
+                if isinstance(current, (bytes, bytearray)):
+                    current = bytes(current).decode("utf-16-le", errors="replace").rstrip("\0")
+                if isinstance(current, str) and current != expected_text:
+                    logger.debug("Skipping clipboard restore because user copied new content.")
+                    return False
+
             backend.empty()
             if snapshot.was_empty:
-                return
+                return True
             for fmt, raw in snapshot.formats.items():
                 try:
                     if fmt == CF_UNICODETEXT:
@@ -203,6 +243,7 @@ class ClipboardManager:
                         backend.set_data(fmt, raw)
                 except Exception as exc:
                     logger.warning("Failed to restore clipboard format %s: %s", fmt, exc)
+            return True
         finally:
             try:
                 backend.close()

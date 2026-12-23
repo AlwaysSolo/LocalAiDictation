@@ -59,7 +59,7 @@ def _sample_windows_devices() -> tuple[list[dict[str, Any]], list[dict[str, Any]
     return raw_devices, hostapis
 
 
-def test_list_and_select_prefers_usb_mme_over_bt_virtual_and_wdmks() -> None:
+def test_list_and_select_prefers_usb_wasapi_over_bt_virtual_and_wdmks() -> None:
     raw_devices, hostapis = _sample_windows_devices()
     devices = list_input_devices(raw_devices=raw_devices, hostapis=hostapis, default_input_index=1)
 
@@ -75,9 +75,9 @@ def test_list_and_select_prefers_usb_mme_over_bt_virtual_and_wdmks() -> None:
     assert by_idx[2].is_bluetooth_hfp is False
 
     preferred = select_preferred_input_device(devices)
-    assert preferred.index == 2
+    assert preferred.index == 5
     assert preferred.name == "Microphone (USB2.0 Device)"
-    assert preferred.hostapi == "MME"
+    assert preferred.hostapi == "Windows WASAPI"
 
 
 def test_select_device_prefers_name_and_hostapi_even_when_indices_swap() -> None:
@@ -94,8 +94,8 @@ def test_select_device_prefers_name_and_hostapi_even_when_indices_swap() -> None
         ).index
         == 5
     )
-    assert select_preferred_input_device(devices, preferred_name="usb2.0").index == 2
-    assert select_preferred_input_device(devices, preferred_index=5).index == 5
+    assert select_preferred_input_device(devices, preferred_name="usb2.0").index == 5
+    assert select_preferred_input_device(devices, preferred_index=2).index == 2
 
     with pytest.raises(AudioDeviceError):
         select_preferred_input_device([])
@@ -144,6 +144,34 @@ def test_silence_gate_and_trim_silence() -> None:
     # 0.5s speech + 0.1s pad on each side ~ 0.7s (allow small frame rounding tolerance).
     trimmed_s = trimmed.size / 16000.0
     assert 0.65 <= trimmed_s <= 0.80
+
+
+def test_default_silence_config_preserves_soft_trailing_words() -> None:
+    sr = 16000
+    t_loud = np.arange(int(1.0 * sr), dtype=np.float32) / sr
+    t_soft = np.arange(int(1.2 * sr), dtype=np.float32) / sr
+    noise = np.full(int(0.5 * sr), 0.0003, dtype=np.float32)
+    loud = (0.08 * np.sin(2.0 * np.pi * 220.0 * t_loud)).astype(np.float32)
+    # RMS ~ 0.0046 (would have been clipped by old 0.008 threshold).
+    soft_tail = (0.0065 * np.sin(2.0 * np.pi * 220.0 * t_soft)).astype(np.float32)
+    trail_silence = np.zeros(int(2.0 * sr), dtype=np.float32)
+    clip = np.concatenate([noise, loud, soft_tail, trail_silence])
+
+    cfg = SilenceConfig()
+    trimmed = trim_silence(clip, cfg)
+    # Speech runs from 0.5s to 2.7s (2.2s); trimmed audio must retain all of the soft tail.
+    assert trimmed.size / sr >= 2.5
+    # End of trimmed clip must reach past the soft tail + padding (at least 3.0s into raw clip).
+    assert trimmed.size >= int(2.6 * sr)
+
+
+def test_fast_integer_ratio_decimation_48k_to_16k() -> None:
+    t = np.arange(48000, dtype=np.float32) / 48000.0
+    wave_48k = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wave_16k = resample_linear(wave_48k, 48000, 16000)
+    assert wave_16k.shape == (16000,)
+    assert wave_16k.dtype == np.float32
+    assert np.isclose(compute_rms(wave_16k), compute_rms(wave_48k), atol=0.01)
 
 
 def test_wav_round_trip_and_stereo_resample(tmp_path: Path) -> None:

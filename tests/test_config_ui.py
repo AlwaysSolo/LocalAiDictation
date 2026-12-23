@@ -213,7 +213,7 @@ def test_settings_window_tabs_apply_and_crud_offscreen() -> None:
         )
         win.config_applied.connect(emitted.append)
 
-        assert win.tabs.count() == 6
+        assert win.tabs.count() == 7
         assert "BT-HFP" in win.mic_combo.itemText(2)
         assert "WH-XB900N" in win.loopback_combo.itemText(1)
 

@@ -24,6 +24,7 @@ from src.llm.editor import AutoEditor
 from src.llm.ollama_client import OllamaClient, OllamaConfig
 from src.llm.openrouter_client import OpenRouterClient, OpenRouterConfig
 from src.llm.snippet_matcher import match_snippets, restore_placeholders
+from src.llm.text_cleanup import strip_noise_tags, strip_trailing_period
 from src.storage.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_DB_PATH,
@@ -32,6 +33,7 @@ from src.storage.config import (
     save_config,
 )
 from src.storage.database import Database
+from src.storage.history import HistoryRepository
 from src.storage.meetings import MeetingRepository
 from src.storage.snippets import SnippetRepository
 from src.storage.tone_rules import ToneMatch, ToneRulesRepository
@@ -69,7 +71,7 @@ RESOURCE_PROFILES: dict[ResourceProfileKey, ResourceProfileSpec] = {
         menu_label="Eco (~1GB peak, 0GB idle)",
         short_label="Eco ~1GB",
         stt_device="cuda",
-        stt_compute_type="int8",
+        stt_compute_type="int8_float16",
         stt_cpu_threads=8,
         stt_idle_unload_s=300.0,
         llm_num_gpu=0,
@@ -81,7 +83,7 @@ RESOURCE_PROFILES: dict[ResourceProfileKey, ResourceProfileSpec] = {
         menu_label="Fast GPU (~2.5GB peak, 0GB idle)",
         short_label="Fast GPU",
         stt_device="cuda",
-        stt_compute_type="int8",
+        stt_compute_type="int8_float16",
         stt_cpu_threads=8,
         stt_idle_unload_s=300.0,
         llm_num_gpu=None,
@@ -170,6 +172,9 @@ class DictationOutcome:
     stt_warning: str | None = None
     edit_latency_s: float = 0.0
     edit_model: str = ""
+    detected_language: str = "en"
+    duration_s: float = 0.0
+    cancelled: bool = False
 
 
 def run_dictation_pipeline(
@@ -185,16 +190,23 @@ def run_dictation_pipeline(
     vocabulary_repo: VocabularyRepository | None = None,
     snippets_repo: SnippetRepository | None = None,
     on_stage: Callable[[str, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> DictationOutcome:
-    """Execute Transcribe (vocab) -> Snippet Match -> optional Auto-Edit -> Inject.
+    """Execute Transcribe (vocab) -> Noise Strip -> Snippet Match -> optional Auto-Edit -> Smart Punct -> Inject.
 
     Both custom vocabulary ``initial_prompt`` AND Voice Snippets run OUTSIDE
     ``auto_edit_enabled`` so they work identically in fast RAW mode and AI mode.
     Full-utterance (``exact``) snippets bypass ``AutoEditor`` completely; ``inline``
     snippets protect verbatim URLs/templates using ``__SNIPPET_N__`` placeholders.
     """
+    if should_cancel is not None and should_cancel():
+        return DictationOutcome(skipped=True, injected_text="", tone=tone, tone_rule=tone_rule, cancelled=True)
+
     if on_stage is not None:
-        on_stage("transcribing", "Transcribing…")
+        if hasattr(stt, "is_loaded") and not stt.is_loaded:
+            on_stage("warming", "Loading model…")
+        else:
+            on_stage("transcribing", "Transcribing…")
 
     lang_hint = language_mode if language_mode in ("en", "fa") else None
     whisper_prompt = (
@@ -209,8 +221,10 @@ def run_dictation_pipeline(
         stt_res = stt.transcribe(audio, language_mode=language_mode)
 
     stt_warning = getattr(stt_res, "warning", None)
+    detected_lang = str(getattr(stt_res, "language", "en") or "en")
+    duration_s = float(getattr(stt_res, "duration_s", 0.0) or 0.0)
 
-    if stt_res.skipped or not stt_res.text:
+    if should_cancel is not None and should_cancel():
         return DictationOutcome(
             skipped=True,
             injected_text="",
@@ -218,6 +232,22 @@ def run_dictation_pipeline(
             tone_rule=tone_rule,
             whisper_prompt=whisper_prompt,
             stt_warning=stt_warning,
+            detected_language=detected_lang,
+            duration_s=duration_s,
+            cancelled=True,
+        )
+
+    cleaned_stt_text = strip_noise_tags(stt_res.text) if not stt_res.skipped else ""
+    if stt_res.skipped or not cleaned_stt_text:
+        return DictationOutcome(
+            skipped=True,
+            injected_text="",
+            tone=tone,
+            tone_rule=tone_rule,
+            whisper_prompt=whisper_prompt,
+            stt_warning=stt_warning,
+            detected_language=detected_lang,
+            duration_s=duration_s,
         )
 
     enabled_snippets = (
@@ -225,7 +255,7 @@ def run_dictation_pipeline(
         if snippets_repo is not None
         else ()
     )
-    snip_match = match_snippets(stt_res.text, enabled_snippets)
+    snip_match = match_snippets(cleaned_stt_text, enabled_snippets)
 
     # Full-utterance exact snippet: bypass AutoEditor completely in both AI and RAW modes.
     if snip_match.mode == "exact" and snip_match.exact_expansion is not None:
@@ -241,9 +271,11 @@ def run_dictation_pipeline(
             snippet_mode="exact",
             snippet_triggers=snip_match.matched_triggers,
             stt_warning=stt_warning,
+            detected_language=detected_lang,
+            duration_s=duration_s,
         )
 
-    final_text = stt_res.text
+    final_text = cleaned_stt_text
     used_fallback = False
     fallback_reason: str | None = None
     auto_edit_used = False
@@ -294,7 +326,7 @@ def run_dictation_pipeline(
             edit_kwargs["tone"] = tone
         if llm_vocab:
             edit_kwargs["vocabulary"] = llm_vocab
-        edit_res = editor.edit(stt_res.text, **edit_kwargs)
+        edit_res = editor.edit(cleaned_stt_text, **edit_kwargs)
         edit_latency_s = float(getattr(edit_res, "latency_s", 0.0))
         edit_model = str(getattr(edit_res, "model", ""))
         final_text = edit_res.text
@@ -302,6 +334,20 @@ def run_dictation_pipeline(
         fallback_reason = edit_res.fallback_reason
         auto_edit_used = True
 
+    if should_cancel is not None and should_cancel():
+        return DictationOutcome(
+            skipped=True,
+            injected_text="",
+            tone=tone,
+            tone_rule=tone_rule,
+            whisper_prompt=whisper_prompt,
+            stt_warning=stt_warning,
+            detected_language=detected_lang,
+            duration_s=duration_s,
+            cancelled=True,
+        )
+
+    final_text = strip_trailing_period(final_text)
     injector.inject_text(final_text)
     return DictationOutcome(
         skipped=False,
@@ -318,6 +364,8 @@ def run_dictation_pipeline(
         stt_warning=stt_warning,
         edit_latency_s=edit_latency_s,
         edit_model=edit_model,
+        detected_language=detected_lang,
+        duration_s=duration_s,
     )
 
 
@@ -372,8 +420,12 @@ def run_app(args: argparse.Namespace) -> int:
             self.qt_app = qt_app
             self.bridge = _AppBridge()
             self._state_lock = threading.Lock()
+            self._mic_op_lock = threading.Lock()
+            self._cancel_start = False
             self._busy = False
             self._recording = False
+            self._warming_up = False
+            self._pipeline_session_id = 0
             self._shutting_down = False
 
             self._config_path = args.config
@@ -383,6 +435,7 @@ def run_app(args: argparse.Namespace) -> int:
             self._tone_repo = ToneRulesRepository(self._db)
             self._snippets_repo = SnippetRepository(self._db)
             self._meetings_repo = MeetingRepository(self._db)
+            self._history_repo = HistoryRepository(self._db)
             self._notetaker: Any | None = None
             self._settings_win: Any | None = None
             self._meeting_busy = False
@@ -431,6 +484,7 @@ def run_app(args: argparse.Namespace) -> int:
             self._injector = TextInjector(
                 InjectorConfig(
                     clipboard_restore_delay_ms=self.app_config.clipboard_restore_delay_ms,
+                    async_restore=True,
                 )
             )
 
@@ -453,6 +507,7 @@ def run_app(args: argparse.Namespace) -> int:
                 mode=self.hotkey_mode,
                 on_start=self._on_hotkey_start,
                 on_stop=self._on_hotkey_stop,
+                on_cancel=self._on_hotkey_cancel,
             )
             self._listener = GlobalHotkeyListener(self._hotkey_sm)
 
@@ -586,6 +641,7 @@ def run_app(args: argparse.Namespace) -> int:
                     tone_repo=self._tone_repo,
                     vocab_repo=self._vocab_repo,
                     snippets_repo=self._snippets_repo,
+                    history_repo=self._history_repo,
                     get_telemetry=self._format_telemetry,
                     on_detect_mode_changed=self._set_hotkey_detecting,
                     use_global_hook_for_detect=True,
@@ -597,6 +653,7 @@ def run_app(args: argparse.Namespace) -> int:
                 self._settings_win.refresh_tone_rules()
                 self._settings_win.refresh_vocabulary()
                 self._settings_win.refresh_snippets()
+                self._settings_win.refresh_history()
             self._settings_win.show()
             self._settings_win.raise_()
             self._settings_win.activateWindow()
@@ -652,7 +709,10 @@ def run_app(args: argparse.Namespace) -> int:
                     on_level=self._on_audio_level,
                 )
             self._injector = TextInjector(
-                InjectorConfig(clipboard_restore_delay_ms=new_cfg.clipboard_restore_delay_ms)
+                InjectorConfig(
+                    clipboard_restore_delay_ms=new_cfg.clipboard_restore_delay_ms,
+                    async_restore=True,
+                )
             )
             self._persist_config()
 
@@ -777,6 +837,7 @@ def run_app(args: argparse.Namespace) -> int:
                 else:
                     meeting_paused = False
                     self._recording = True
+                    self._cancel_start = False
                     self._captured_window = window_info
                     self._captured_tone = tone_match
             if meeting_paused:
@@ -791,43 +852,126 @@ def run_app(args: argparse.Namespace) -> int:
                 tone_match.rule_name,
                 tone_match.matched_by,
             )
+            # Pre-warm STT model while the user speaks so cold loads finish before release.
+            self._warm_up_stt_async()
 
             def _start_mic() -> None:
-                try:
-                    self._recorder.start()
-                    self.bridge.hud_state.emit("recording", "Listening…")
-                    self.bridge.tray_status.emit("recording", "Listening…")
-                except AudioDeviceError as exc:
+                with self._mic_op_lock:
                     with self._state_lock:
-                        self._recording = False
-                    self._hotkey_sm.force_idle()
-                    logger.error("Mic start failed: %s", exc)
-                    self._notifier.notify_mic_error(str(exc))
-                    self._update_idle_status()
+                        cancelled = self._cancel_start or not self._recording or self._shutting_down
+                    if cancelled:
+                        return
+                    try:
+                        self._recorder.start()
+                        with self._state_lock:
+                            still_recording = self._recording and not self._cancel_start
+                        if not still_recording:
+                            self._recorder.stop()
+                            return
+                        self.bridge.hud_state.emit("recording", "Listening…")
+                        self.bridge.tray_status.emit("recording", "Listening…")
+                    except AudioDeviceError as exc:
+                        with self._state_lock:
+                            self._recording = False
+                        self._hotkey_sm.force_idle()
+                        logger.error("Mic start failed: %s", exc)
+                        self._notifier.notify_mic_error(str(exc))
+                        self._update_idle_status()
 
             threading.Thread(target=_start_mic, daemon=True, name="localflow-mic-start").start()
+
+        def _warm_up_stt_async(self) -> None:
+            with self._state_lock:
+                if self._shutting_down or self._meeting_busy or self._warming_up:
+                    return
+                stt = self._stt
+                if stt.is_loaded:
+                    return
+                self._warming_up = True
+
+            def _worker() -> None:
+                try:
+                    load_s = stt.load()
+                    logger.info("Pre-warmed STT model while speaking in %.2fs.", load_s)
+                except Exception as exc:
+                    logger.warning("STT pre-warm failed: %s", exc)
+                finally:
+                    with self._state_lock:
+                        self._warming_up = False
+
+            threading.Thread(target=_worker, daemon=True, name="localflow-stt-warmup").start()
+
+        def _on_hotkey_cancel(self) -> None:
+            with self._state_lock:
+                if self._recording:
+                    self._recording = False
+                    self._cancel_start = True
+                    self._pipeline_session_id += 1
+                    was_recording = True
+                elif self._busy:
+                    self._pipeline_session_id += 1
+                    was_recording = False
+                else:
+                    return
+
+            if was_recording:
+                def _discard() -> None:
+                    with self._mic_op_lock:
+                        try:
+                            self._recorder.stop()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_discard, daemon=True, name="localflow-mic-cancel").start()
+
+            logger.info("Dictation cancelled by Escape.")
+            self.bridge.hud_state.emit("skipped", "Cancelled")
+            self._update_idle_status()
 
         def _on_hotkey_stop(self) -> None:
             with self._state_lock:
                 if not self._recording:
                     return
                 self._recording = False
+                self._cancel_start = True
                 self._busy = True
+                self._pipeline_session_id += 1
+                session_id = self._pipeline_session_id
+                stt_loaded = self._stt.is_loaded
+            # Switch HUD immediately so there is zero dead gap during mic drain/teardown.
+            stage = "transcribing" if stt_loaded else "warming"
+            label = "Transcribing…" if stt_loaded else "Loading model…"
+            self.bridge.hud_state.emit(stage, label)
+            self.bridge.tray_status.emit(stage, label)
 
-            threading.Thread(target=self._process_pipeline, daemon=True, name="localflow-pipeline").start()
+            threading.Thread(
+                target=self._process_pipeline,
+                args=(session_id,),
+                daemon=True,
+                name="localflow-pipeline",
+            ).start()
 
-        def _process_pipeline(self) -> None:
+        def _process_pipeline(self, session_id: int) -> None:
             try:
-                audio = self._recorder.stop()
+                with self._mic_op_lock:
+                    audio = self._recorder.stop()
 
                 with self._state_lock:
+                    if self._pipeline_session_id != session_id:
+                        return
                     stt = self._stt
                     editor = self._editor
                     lang_mode = self.language_mode
                     use_llm = self.auto_edit_enabled
                     tone_match = self._captured_tone
 
+                def _is_cancelled() -> bool:
+                    with self._state_lock:
+                        return self._pipeline_session_id != session_id or self._shutting_down
+
                 def _emit_stage(stage: str, label: str) -> None:
+                    if _is_cancelled():
+                        return
                     self.bridge.hud_state.emit(stage, label)
                     tray_label = f"{label} ({tone_match.tone})" if stage == "editing" else label
                     self.bridge.tray_status.emit(stage, tray_label)
@@ -844,13 +988,36 @@ def run_app(args: argparse.Namespace) -> int:
                     vocabulary_repo=self._vocab_repo,
                     snippets_repo=self._snippets_repo,
                     on_stage=_emit_stage,
+                    should_cancel=_is_cancelled,
                 )
                 if outcome.stt_warning:
                     self._notifier.notify_cuda_fallback(outcome.stt_warning)
+                if outcome.cancelled:
+                    return
                 if outcome.skipped:
                     self.bridge.hud_state.emit("skipped", "No speech")
                     self._update_idle_status()
                     return
+
+                # Record text-only history + lifetime stats (never writes dictation WAVs to disk).
+                history_mode = (
+                    "snippet"
+                    if outcome.snippet_mode == "exact"
+                    else ("ai" if outcome.auto_edit_used and not outcome.used_fallback else "raw")
+                )
+                model_label = outcome.edit_model or stt.config.model_name
+                try:
+                    self._history_repo.add(
+                        outcome.injected_text,
+                        duration_s=outcome.duration_s,
+                        language=outcome.detected_language,
+                        mode=history_mode,
+                        tone=outcome.tone,
+                        app_exe=tone_match.exe_name,
+                        model=model_label,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to record dictation history: %s", exc)
 
                 if outcome.used_fallback:
                     reason = outcome.fallback_reason or "LLM unavailable"

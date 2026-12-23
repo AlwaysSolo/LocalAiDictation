@@ -261,3 +261,125 @@ def test_cli_parser_options() -> None:
     assert args.mode == "fa"
     assert args.benchmark is True
     assert args.save_wav == Path("data/fa.wav")
+
+
+def test_whisper_service_single_pass_reuses_encoder_and_telemetry_is_lock_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+    import types
+
+    class _FakeGenRes:
+        def __init__(self, ids: list[int]) -> None:
+            self.sequences_ids = [ids]
+
+    class _FakeInnerModel:
+        is_multilingual = True
+
+        def __init__(self) -> None:
+            self.detect_calls = 0
+            self.generate_calls: list[dict[str, Any]] = []
+
+        def detect_language(self, encoder_output: Any) -> list[list[tuple[str, float]]]:
+            self.detect_calls += 1
+            return [[("<|ar|>", 0.7), ("<|fa|>", 0.25), ("<|en|>", 0.05)]]
+
+        def generate(self, encoder_output: Any, prompts: list[list[int]], **kwargs: Any) -> list[_FakeGenRes]:
+            self.generate_calls.append({"prompt": prompts[0], **kwargs})
+            return [_FakeGenRes([101, 102, 50257])]
+
+    class _FakeCT2Model:
+        def __init__(self) -> None:
+            self.model = _FakeInnerModel()
+            self.hf_tokenizer = object()
+            self.encode_calls = 0
+            self.transcribe_calls = 0
+            self.feature_extractor = types.SimpleNamespace(nb_max_frames=3000)
+
+        def _extract(self, audio: np.ndarray) -> np.ndarray:
+            return np.zeros((128, 200), dtype=np.float32)
+
+        def encode(self, features: np.ndarray) -> str:
+            self.encode_calls += 1
+            assert features.shape == (128, 3000)
+            return "ENC"
+
+        def transcribe(self, audio: np.ndarray, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+            self.transcribe_calls += 1
+            return [_FakeSegment(0.0, 1.0, "fallback")], {}
+
+    ct2_model = _FakeCT2Model()
+    # Make feature_extractor callable with .nb_max_frames attribute.
+    class _FE:
+        nb_max_frames = 3000
+
+        def __call__(self, audio: np.ndarray) -> np.ndarray:
+            return np.zeros((128, 200), dtype=np.float32)
+
+    ct2_model.feature_extractor = _FE()
+    tok_init_count = 0
+
+    class _FakeTokenizer:
+        sot_prev = 10
+        sot_sequence = [1, 2, 3]
+        no_timestamps = 4
+        eot = 50257
+        timestamp_begin = 50364
+        non_speech_tokens = (99,)
+
+        def __init__(self, hf_tok: Any, multi: bool, task: str, language: str) -> None:
+            nonlocal tok_init_count
+            tok_init_count += 1
+            self.language = language
+
+        def encode(self, text: str) -> list[int]:
+            return [20, 21, 22]
+
+        def decode(self, ids: list[int]) -> str:
+            return "سلام، می\u200cخواهم تست کنم."
+
+    fake_audio_mod = types.ModuleType("faster_whisper.audio")
+    fake_audio_mod.pad_or_trim = lambda feat, length: np.zeros((feat.shape[0], length), dtype=np.float32)
+    fake_tok_mod = types.ModuleType("faster_whisper.tokenizer")
+    fake_tok_mod.Tokenizer = _FakeTokenizer
+    monkeypatch.setitem(sys.modules, "faster_whisper.audio", fake_audio_mod)
+    monkeypatch.setitem(sys.modules, "faster_whisper.tokenizer", fake_tok_mod)
+
+    svc = WhisperService(
+        WhisperConfig(device="cuda", compute_type="int8_float16", beam_size=1, vad_filter=False),
+        model_factory=lambda cfg, dev, ct: ct2_model,
+    )
+    clip = _speech_clip()
+    res1 = svc.transcribe(clip, initial_prompt="LocalFlow")
+    res2 = svc.transcribe(clip)
+
+    assert res1.language == "fa"
+    assert "\u200c" in res1.text
+    assert ct2_model.encode_calls == 2  # Exactly 1 encode per call (NOT 2!)
+    assert ct2_model.model.detect_calls == 2
+    assert ct2_model.transcribe_calls == 0
+    assert tok_init_count == 1  # Tokenizer cached for 'fa'
+    assert 10 in ct2_model.model.generate_calls[0]["prompt"]  # sot_prev for initial_prompt
+    assert 4 in ct2_model.model.generate_calls[0]["prompt"]  # no_timestamps token
+
+    # Verify telemetry reads DO NOT block when another thread holds inference _lock.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold() -> None:
+        with svc._lock:
+            lock_held.set()
+            release_lock.wait(timeout=1.0)
+
+    t = threading.Thread(target=_hold)
+    t.start()
+    assert lock_held.wait(timeout=1.0)
+    t0 = time.perf_counter()
+    assert svc.is_loaded is True
+    assert svc.device_used == "cuda"
+    assert svc.compute_type_used == "int8_float16"
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    release_lock.set()
+    t.join(timeout=1.0)
+    assert elapsed_ms < 50.0

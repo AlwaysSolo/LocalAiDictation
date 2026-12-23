@@ -53,9 +53,9 @@ _BLUETOOTH_PATTERNS = (
 )
 
 _HOSTAPI_PRIORITY = {
-    "MME": 0,
+    "Windows WASAPI": 0,
     "Windows DirectSound": 1,
-    "Windows WASAPI": 2,
+    "MME": 2,
     "Windows WDM-KS": 9,
 }
 

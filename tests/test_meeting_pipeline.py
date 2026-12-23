@@ -112,7 +112,8 @@ def test_database_migrates_v2_to_v3_non_destructively(tmp_path: Path) -> None:
     conn.close()
 
     with Database(db_file) as db:
-        assert db.get_schema_version() == SCHEMA_VERSION == 3
+        assert db.get_schema_version() == SCHEMA_VERSION
+        assert SCHEMA_VERSION >= 3
         assert [t.name for t in ToneRulesRepository(db).list_rules()] == ["CustomApp"]
         assert [v.term for v in VocabularyRepository(db).list_entries()] == ["LocalFlow"]
         assert [s.trigger for s in SnippetRepository(db).list_entries()] == ["my cal"]

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from src.win32.clipboard import ClipboardManager
+from src.win32.clipboard import ClipboardManager, ClipboardSnapshot
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -96,6 +97,7 @@ class InjectorConfig:
     pre_paste_delay_ms: int = 30
     clipboard_restore_delay_ms: int = 200  # Electron-safe default (VS Code, Slack, Discord).
     release_modifiers: bool = True
+    async_restore: bool = False
 
 
 def _default_get_pressed_modifiers() -> list[int]:
@@ -151,6 +153,45 @@ class TextInjector:
         self._send_events = send_events or _default_send_events
         self._get_pressed_modifiers = get_pressed_modifiers or _default_get_pressed_modifiers
         self._sleep = sleep_fn
+        self._restore_lock = threading.Lock()
+        self._restore_timer: threading.Timer | None = None
+        self._pending_snapshot: ClipboardSnapshot | None = None
+
+    def _take_pending_snapshot(self) -> ClipboardSnapshot | None:
+        with self._restore_lock:
+            if self._restore_timer is not None:
+                self._restore_timer.cancel()
+                self._restore_timer = None
+            snap = self._pending_snapshot
+            self._pending_snapshot = None
+            return snap
+
+    def _schedule_restore(
+        self,
+        snapshot: ClipboardSnapshot,
+        delay_s: float,
+        *,
+        expected_text: str | None = None,
+    ) -> None:
+        def _do_restore() -> None:
+            with self._restore_lock:
+                if self._pending_snapshot is not snapshot:
+                    return
+                self._pending_snapshot = None
+                self._restore_timer = None
+            try:
+                self.clipboard.restore(snapshot, expected_text=expected_text)
+            except Exception:
+                pass
+
+        with self._restore_lock:
+            if self._restore_timer is not None:
+                self._restore_timer.cancel()
+            self._pending_snapshot = snapshot
+            timer = threading.Timer(delay_s, _do_restore)
+            timer.daemon = True
+            self._restore_timer = timer
+            timer.start()
 
     def build_paste_events(self) -> list[KeyEvent]:
         """Return KEYUP events for held modifiers (if enabled) followed by Ctrl+V."""
@@ -173,14 +214,26 @@ class TextInjector:
         if not text:
             return False
 
-        snapshot = self.clipboard.backup()
+        # Preserve the true user clipboard if a rapid back-to-back paste fires before timer.
+        pending = self._take_pending_snapshot()
+        snapshot = pending if pending is not None else self.clipboard.backup()
+        completed = False
         try:
             self.clipboard.set_excluded_text(text)
             if self.config.pre_paste_delay_ms > 0:
                 self._sleep(self.config.pre_paste_delay_ms / 1000.0)
             self._send_events(self.build_paste_events())
+            completed = True
+            if self.config.async_restore and self.config.clipboard_restore_delay_ms > 0:
+                self._schedule_restore(
+                    snapshot,
+                    self.config.clipboard_restore_delay_ms / 1000.0,
+                    expected_text=text,
+                )
+                return True
             if self.config.clipboard_restore_delay_ms > 0:
                 self._sleep(self.config.clipboard_restore_delay_ms / 1000.0)
             return True
         finally:
-            self.clipboard.restore(snapshot)
+            if not (completed and self.config.async_restore and self.config.clipboard_restore_delay_ms > 0):
+                self.clipboard.restore(snapshot, expected_text=(text if completed else None))
