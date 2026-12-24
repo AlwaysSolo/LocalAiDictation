@@ -43,6 +43,7 @@ class AppConfig:
     clipboard_restore_delay_ms: int = 200
     stt_idle_unload_seconds: float = DEFAULT_IDLE_UNLOAD_SECONDS
     llm_keep_alive: str = "2m"
+    show_floating_mic: bool = True
 
 
 def _sanitize_config(config: AppConfig) -> AppConfig:
@@ -63,6 +64,7 @@ def _sanitize_config(config: AppConfig) -> AppConfig:
     if not config.hotkey or not str(config.hotkey).strip():
         config.hotkey = defaults.hotkey
     config.auto_edit_enabled = bool(config.auto_edit_enabled)
+    config.show_floating_mic = bool(config.show_floating_mic)
     try:
         delay = int(config.clipboard_restore_delay_ms)
         config.clipboard_restore_delay_ms = max(0, min(5000, delay))

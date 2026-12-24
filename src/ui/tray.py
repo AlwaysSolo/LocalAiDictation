@@ -58,6 +58,7 @@ class LocalFlowTray(QSystemTrayIcon):
     open_notetaker_requested = Signal()
     open_settings_requested = Signal()
     auto_edit_toggled = Signal(bool)
+    floating_mic_toggled = Signal(bool)
     language_selected = Signal(str)
     hotkey_mode_selected = Signal(str)
     profile_selected = Signal(str)
@@ -67,6 +68,7 @@ class LocalFlowTray(QSystemTrayIcon):
         self,
         *,
         auto_edit_enabled: bool = True,
+        show_floating_mic: bool = True,
         language_mode: str = "auto_en_fa",
         hotkey_mode: str = "push_to_talk",
         profile_key: str = "eco",
@@ -107,6 +109,11 @@ class LocalFlowTray(QSystemTrayIcon):
         self._auto_edit_action.setChecked(bool(auto_edit_enabled))
         self._auto_edit_action.toggled.connect(self.auto_edit_toggled.emit)
         self._menu.addAction(self._auto_edit_action)
+
+        self._floating_mic_action = QAction("Floating Mic Button (Mouse)", self._menu, checkable=True)
+        self._floating_mic_action.setChecked(bool(show_floating_mic))
+        self._floating_mic_action.toggled.connect(self.floating_mic_toggled.emit)
+        self._menu.addAction(self._floating_mic_action)
         self._menu.addSeparator()
 
         # Language submenu.
@@ -184,6 +191,13 @@ class LocalFlowTray(QSystemTrayIcon):
             self._auto_edit_action.setChecked(bool(enabled))
         finally:
             self._auto_edit_action.blockSignals(prev)
+
+    def sync_floating_mic(self, enabled: bool) -> None:
+        prev = self._floating_mic_action.blockSignals(True)
+        try:
+            self._floating_mic_action.setChecked(bool(enabled))
+        finally:
+            self._floating_mic_action.blockSignals(prev)
 
     def sync_hotkey_mode(self, mode: str) -> None:
         action = self._hotkey_actions.get(mode)

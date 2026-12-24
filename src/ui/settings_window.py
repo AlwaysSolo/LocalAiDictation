@@ -473,6 +473,12 @@ class SettingsWindow(QWidget):
         self.auto_edit_cb.setToolTip("Uncheck for instant RAW mode (zero LLM latency/RAM).")
         form.addRow("", self.auto_edit_cb)
 
+        self.floating_mic_cb = QCheckBox("Show floating mouse Hold-to-Talk mic button on screen edge")
+        self.floating_mic_cb.setToolTip(
+            "Hover the small edge tab to pop it open, hold left-click to speak, release to transcribe & paste."
+        )
+        form.addRow("", self.floating_mic_cb)
+
         self.restore_delay_spin = QSpinBox()
         self.restore_delay_spin.setRange(0, 5000)
         self.restore_delay_spin.setSingleStep(50)
@@ -860,6 +866,7 @@ class SettingsWindow(QWidget):
         self._set_combo_value(self.hotkey_combo, config.hotkey)
         self._set_combo_value(self.hotkey_mode_combo, config.hotkey_mode)
         self.auto_edit_cb.setChecked(config.auto_edit_enabled)
+        self.floating_mic_cb.setChecked(config.show_floating_mic)
         self.restore_delay_spin.setValue(config.clipboard_restore_delay_ms)
         self.startup_cb.setChecked(self._startup_getter())
 
@@ -905,6 +912,7 @@ class SettingsWindow(QWidget):
             clipboard_restore_delay_ms=self.restore_delay_spin.value(),
             stt_idle_unload_seconds=float(self.stt_unload_spin.value()),
             llm_keep_alive=self.keep_alive_combo.currentText().strip() or "2m",
+            show_floating_mic=self.floating_mic_cb.isChecked(),
         )
 
     def apply_and_save(self) -> bool:

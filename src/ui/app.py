@@ -379,6 +379,7 @@ def run_app(args: argparse.Namespace) -> int:
     from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
     from src.ui.hud import FloatingHUD
+    from src.ui.mic_dock import FloatingMicDock
     from src.ui.notifications import NotificationManager
     from src.ui.tray import LocalFlowTray
 
@@ -493,8 +494,11 @@ def run_app(args: argparse.Namespace) -> int:
             self.hud.set_profile_label(RESOURCE_PROFILES[self.profile_key].short_label)
             self.hud.set_auto_edit_enabled(self.auto_edit_enabled)
 
+            self.mic_dock = FloatingMicDock()
+
             self.tray = LocalFlowTray(
                 auto_edit_enabled=self.auto_edit_enabled,
+                show_floating_mic=self.app_config.show_floating_mic,
                 language_mode=self.language_mode,
                 hotkey_mode=self.hotkey_mode,
                 profile_key=self.profile_key,
@@ -525,15 +529,21 @@ def run_app(args: argparse.Namespace) -> int:
                 self.tray.showMessage(title, body, icon, 3500)
 
             self.bridge.hud_state.connect(self.hud.set_state)
+            self.bridge.hud_state.connect(self.mic_dock.set_state)
             self.bridge.audio_level.connect(self.hud.set_audio_level)
+            self.bridge.audio_level.connect(self.mic_dock.set_audio_level)
             self.bridge.tray_status.connect(self.tray.update_status)
             self.bridge.tray_telemetry.connect(self.tray.update_telemetry)
             self.bridge.toast.connect(_show_toast)
+
+            self.mic_dock.hold_started.connect(self._on_mouse_hold_start)
+            self.mic_dock.hold_released.connect(self._on_mouse_hold_stop)
 
             self.tray.toggle_recording_requested.connect(self._toggle_from_tray)
             self.tray.open_notetaker_requested.connect(self.open_notetaker)
             self.tray.open_settings_requested.connect(self.open_settings)
             self.tray.auto_edit_toggled.connect(self.set_auto_edit_enabled)
+            self.tray.floating_mic_toggled.connect(self.set_floating_mic_enabled)
             self.tray.language_selected.connect(self.set_language_mode)
             self.tray.hotkey_mode_selected.connect(self.set_hotkey_mode)
             self.tray.profile_selected.connect(self.set_profile)
@@ -545,6 +555,8 @@ def run_app(args: argparse.Namespace) -> int:
 
         def start(self) -> None:
             self.tray.show()
+            if self.app_config.show_floating_mic:
+                self.mic_dock.show()
             self._update_idle_status()
             self._emit_telemetry()
             self._telemetry_timer.start()
@@ -698,6 +710,11 @@ def run_app(args: argparse.Namespace) -> int:
             self.tray.sync_hotkey_mode(self.hotkey_mode)
             self.tray.sync_profile(self.profile_key)
             self.tray.sync_auto_edit(self.auto_edit_enabled)
+            self.tray.sync_floating_mic(new_cfg.show_floating_mic)
+            if new_cfg.show_floating_mic:
+                self.mic_dock.show()
+            else:
+                self.mic_dock.hide()
 
             if not self._recorder.is_recording:
                 self._recorder = MicRecorder(
@@ -758,6 +775,28 @@ def run_app(args: argparse.Namespace) -> int:
 
         def _on_audio_level(self, rms: float) -> None:
             self.bridge.audio_level.emit(rms)
+
+        def _on_mouse_hold_start(self) -> None:
+            # Always behaves as Press-to-Talk regardless of keyboard hotkey mode.
+            self._on_hotkey_start()
+            with self._state_lock:
+                recording = self._recording
+            if not recording:
+                self.mic_dock.reset_hold()
+
+        def _on_mouse_hold_stop(self) -> None:
+            self._on_hotkey_stop()
+
+        def set_floating_mic_enabled(self, enabled: bool) -> None:
+            show = bool(enabled)
+            self.app_config.show_floating_mic = show
+            self.tray.sync_floating_mic(show)
+            if show:
+                self.mic_dock.show()
+            else:
+                self.mic_dock.hide()
+            self._persist_config()
+            logger.info("Floating Mic Button set to %s.", "ON" if show else "OFF")
 
         def _toggle_from_tray(self) -> None:
             with self._state_lock:
@@ -1102,6 +1141,7 @@ def run_app(args: argparse.Namespace) -> int:
                 self._db.close()
             except Exception:
                 pass
+            self.mic_dock.hide()
             self.hud.hide()
             self.tray.hide()
             self.qt_app.quit()
